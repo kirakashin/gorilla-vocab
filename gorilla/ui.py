@@ -37,6 +37,17 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     return f"{n} {w}"
 
 
+def safe_cell(v) -> str:
+    """CSV cell that Excel won't treat as a formula (text comes from an LLM)."""
+    s = str(v or "")
+    return "'" + s if s[:1] in ("=", "+", "-", "@") else s
+
+
+def flat(s: str) -> str:
+    """One line, no tabs — for the Anki TSV."""
+    return re.sub(r"[\t\r\n]+", " ", s or "")
+
+
 def open_url(url: str) -> None:
     QDesktopServices.openUrl(QUrl(url))
 
@@ -305,6 +316,7 @@ class AnalyzeWorker(QThread):
     progress = Signal(int, int, str)
     done = Signal(list, bool, str, str, str)  # items, from_cache, lang, text_hash, params
     failed = Signal(str)
+    warn = Signal(str)  # partial result: some fragments failed (not cached)
 
     def __init__(self, path: str, settings: Settings, store: Store, force: bool, source_id: str | None = None):
         super().__init__()
@@ -330,9 +342,17 @@ class AnalyzeWorker(QThread):
                     return
             self.progress.emit(0, 0, f"{plural(len(text.splitlines()), 'строка', 'строки', 'строк')} субтитров, "
                                      f"язык: {LANGS[lang][1]}")
-            items = extract(text, s, lang, progress=self.progress.emit, cancelled=lambda: self._cancel)
+            items, errors = extract(text, s, lang, progress=self.progress.emit, cancelled=lambda: self._cancel)
             if self._cancel:
                 self.failed.emit("Отменено.")
+                return
+            if not items:
+                self.failed.emit("\n".join(errors) if errors else "ИИ не нашёл ни одного слова — проверь субтитры.")
+                return
+            if errors:  # incomplete: show it, but don't cache, so re-opening retries the whole film
+                self.done.emit(items, False, lang, "", "")
+                self.warn.emit("Часть фильма не разобрана, список неполный:\n" + "\n".join(errors[:3])
+                               + "\n\nОткрой файл ещё раз, чтобы повторить.")
                 return
             self.store.put_cache(h, params, Path(self.path).name, items)
             self.done.emit(items, False, lang, h, params)
@@ -1006,10 +1026,6 @@ class ListPage(QWidget):
         cl.addLayout(hbox(self.summary, "stretch", keys))
         self.min_level = ""
         self.view.selectionModel().currentChanged.connect(lambda *_: self.selection_changed.emit())
-        model.modelReset.connect(self._after_reset)
-
-    def _after_reset(self):
-        self.view.selectionModel().currentChanged.connect(lambda *_: self.selection_changed.emit())
 
     def set_level(self, lvl: str):
         # pills = "from level X": clicking the lowest active pill again shows all levels
@@ -1032,9 +1048,11 @@ class ListPage(QWidget):
 class CardsPage(QWidget):
     mark = Signal(dict, str)
 
-    def __init__(self, native_getter):
+    def __init__(self, native_getter, status_getter):
         super().__init__()
         self.native_getter = native_getter
+        self.status_getter = status_getter
+        self.history: list[tuple[dict, str, str]] = []
         self.deck: list[dict] = []
         self.i = 0
         self.session = {STATUS_KNOWN: 0, STATUS_LEARN: 0, STATUS_IGNORE: 0}
@@ -1146,6 +1164,7 @@ class CardsPage(QWidget):
     def set_deck(self, items: list[dict]):
         self.deck = items
         self.i = 0
+        self.history = []
         self.session = {STATUS_KNOWN: 0, STATUS_LEARN: 0, STATUS_IGNORE: 0}
         self.show_card()
 
@@ -1224,15 +1243,22 @@ class CardsPage(QWidget):
         it = self.current()
         if not it:
             return
+        self.history.append((it, self.status_getter(it), st))
         self.mark.emit(it, st)
         self.session[st] += 1
         self.i += 1
         self.show_card()
 
     def back(self):
-        if self.i > 0:
-            self.i -= 1
-            self.show_card()
+        """Step back and undo the last mark (restores the previous status)."""
+        if self.i == 0:
+            return
+        self.i -= 1
+        if self.history:
+            it, prev, st = self.history.pop()
+            self.mark.emit(it, prev)
+            self.session[st] = max(0, self.session[st] - 1)
+        self.show_card()
 
 
 # ================================================================ settings
@@ -1378,9 +1404,9 @@ class SettingsPage(QWidget):
         self.show_key.setToolTip("Показать / скрыть")
         self.show_key.clicked.connect(lambda: self.key.setEchoMode(
             QLineEdit.Normal if self.key.echoMode() == QLineEdit.Password else QLineEdit.Password))
-        test = button("Проверить", "outline")
-        test.clicked.connect(self.test)
-        kl.addLayout(hbox(self.key, self.show_key, test, spacing=8))
+        self.test_btn = button("Проверить", "outline")
+        self.test_btn.clicked.connect(self.test)
+        kl.addLayout(hbox(self.key, self.show_key, self.test_btn, spacing=8))
         self.site = label("", 13, 400, T.MUTED)
         self.site.setOpenExternalLinks(True)
         self.site.setTextFormat(Qt.RichText)
@@ -1574,14 +1600,33 @@ class SettingsPage(QWidget):
     def test(self):
         self.save_key()
         self.save_base()
-        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.test_btn.setEnabled(False)
+        self.test_btn.setText("Проверяю…")
+        self._ping = PingWorker(self.s)
+        self._ping.result.connect(self._ping_done)
+        self._ping.start()
+
+    def _ping_done(self, ok: bool, msg: str):
+        self.test_btn.setEnabled(True)
+        self.test_btn.setText("Проверить")
+        if ok:
+            QMessageBox.information(self, "Работает", f"{self.s.provider} · {self.s.model} отвечает:\n{msg}")
+        else:
+            QMessageBox.warning(self, "Ошибка", msg)
+
+
+class PingWorker(QThread):
+    result = Signal(bool, str)
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.s = settings
+
+    def run(self):
         try:
-            ans = ping(self.s)
-            QMessageBox.information(self, "Работает", f"{self.s.provider} · {self.s.model} отвечает:\n{ans}")
+            self.result.emit(True, ping(self.s))
         except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, "Ошибка", str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
+            self.result.emit(False, str(e))
 
 
 # ================================================================ main window
@@ -1630,7 +1675,7 @@ class MainWindow(QMainWindow):
         wl.addWidget(self.sidebar)
         self.modes = QStackedWidget()
         self.listp = ListPage(self.model, native)
-        self.cards = CardsPage(native)
+        self.cards = CardsPage(native, self.model.st)
         self.modes.addWidget(self.listp)
         self.modes.addWidget(self.cards)
         wl.addWidget(self.modes, 1)
@@ -1738,6 +1783,9 @@ class MainWindow(QMainWindow):
         self.refresh_library()
 
     def open_film(self, f: dict):
+        if self.worker and self.worker.isRunning():
+            self.header.status.setText("Дождись окончания разбора или нажми «Отмена»")
+            return
         if f["items"] is not None:
             self.film = {k: f[k] for k in ("path", "title", "lang", "text_hash", "params")}
             self.show_items(f["items"], cached=True)
@@ -1827,6 +1875,7 @@ class MainWindow(QMainWindow):
         self.worker.progress.connect(self.on_progress)
         self.worker.done.connect(self.on_done)
         self.worker.failed.connect(self.on_failed)
+        self.worker.warn.connect(lambda m: QMessageBox.warning(self, "Gorilla", m))
         self.worker.finished.connect(self.on_finished)
         self.header.open.setEnabled(False)
         self.header.cancel.show()
@@ -1848,7 +1897,8 @@ class MainWindow(QMainWindow):
 
     def on_done(self, items: list, cached: bool, lang: str, h: str, params: str):
         p = Path(self.pending_path)
-        self.store.add_film(str(p), p.name, lang, h, params)
+        if h:  # empty hash = partial result, not cached — don't point the library at it
+            self.store.add_film(str(p), p.name, lang, h, params)
         self.film = {"path": str(p), "title": p.name, "lang": lang, "text_hash": h, "params": params}
         self.show_items(items, cached)
 
@@ -2011,16 +2061,16 @@ class MainWindow(QMainWindow):
                     if it.get("note"):
                         back += f"<br><small>{html.escape(it['note'])}</small>"
                     back += f"<br><i>{html.escape(it['example'])}</i>"
-                    f.write(f"{it['term']}\t{back.replace(chr(9), ' ')}\n")
+                    f.write(f"{flat(it['term'])}\t{flat(back)}\n")
         else:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f, delimiter=";")
                 w.writerow(["term", "translation", "meaning", "kind", "cefr", "difficulty", "zipf", "count",
                             "example", "note", "status"])
                 for it in rows:
-                    w.writerow([it["term"], it["translation"], it["meaning"], it["kind"], it["cefr"],
-                                it["difficulty"], it["zipf"], it["count"], it["example"], it.get("note", ""),
-                                self.model.st(it)])
+                    w.writerow([safe_cell(it["term"]), safe_cell(it["translation"]), safe_cell(it["meaning"]),
+                                it["kind"], it["cefr"], it["difficulty"], it["zipf"], it["count"],
+                                safe_cell(it["example"]), safe_cell(it.get("note", "")), self.model.st(it)])
         self.header.status.setText(f"Экспортировано {len(rows)} → {Path(path).name}")
 
     def closeEvent(self, e):

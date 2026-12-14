@@ -13,6 +13,10 @@ class LLMError(Exception):
     pass
 
 
+class FatalLLMError(LLMError):
+    """Retrying other fragments is pointless (bad key, unknown model, wrong URL)."""
+
+
 # Claude models that accept output_config.effort / server-side refusal fallbacks
 _EFFORT_MODELS = re.compile(r"^claude-(opus|sonnet|haiku|fable|mythos)-5")
 _FALLBACK_MODELS = re.compile(r"^claude-(opus-5-5|opus-5$|sonnet-5-5|fable-5-[12]|mythos-5-[12])")
@@ -21,7 +25,7 @@ _FALLBACK_MODELS = re.compile(r"^claude-(opus-5-5|opus-5$|sonnet-5-5|fable-5-[12
 def complete(settings: Settings, system: str, user: str) -> str:
     """Send one system+user prompt, return the raw text answer."""
     if not settings.api_key and "localhost" not in settings.base_url:
-        raise LLMError(f"Не задан API-ключ для «{settings.provider}». Открой Настройки.")
+        raise FatalLLMError(f"Не задан API-ключ для «{settings.provider}». Открой Настройки.")
     if settings.preset["kind"] == "anthropic":
         return _anthropic(settings, system, user)
     return _openai_compat(settings, system, user)
@@ -56,15 +60,15 @@ def _anthropic(s: Settings, system: str, user: str) -> str:
         with stream_fn(**kwargs) as stream:
             msg = stream.get_final_message()
     except anthropic.AuthenticationError as e:
-        raise LLMError("Anthropic: неверный API-ключ.") from e
+        raise FatalLLMError("Anthropic: неверный API-ключ.") from e
     except anthropic.NotFoundError as e:
-        raise LLMError(f"Anthropic: модель «{model}» не найдена.") from e
+        raise FatalLLMError(f"Anthropic: модель «{model}» не найдена.") from e
     except anthropic.RateLimitError as e:
         raise LLMError("Anthropic: превышен лимит запросов, уменьши параллельность в настройках.") from e
     except anthropic.APIStatusError as e:
         raise LLMError(f"Anthropic API {e.status_code}: {e.message}") from e
     except anthropic.APIConnectionError as e:
-        raise LLMError(f"Anthropic: нет соединения ({e}).") from e
+        raise FatalLLMError(f"Anthropic: нет соединения ({e}).") from e
     if msg.stop_reason == "refusal":
         raise LLMError("Модель отказалась обрабатывать этот фрагмент.")
     return "".join(b.text for b in msg.content if b.type == "text")
@@ -88,15 +92,15 @@ def _openai_compat(s: Settings, system: str, user: str) -> str:
             # some models/providers don't support JSON mode or the extra params — the prompt asks for JSON anyway
             r = client.chat.completions.create(**kwargs)
     except openai.AuthenticationError as e:
-        raise LLMError(f"{s.provider}: неверный API-ключ.") from e
+        raise FatalLLMError(f"{s.provider}: неверный API-ключ.") from e
     except openai.NotFoundError as e:
-        raise LLMError(f"{s.provider}: модель «{s.model}» не найдена (или неверный base URL).") from e
+        raise FatalLLMError(f"{s.provider}: модель «{s.model}» не найдена (или неверный base URL).") from e
     except openai.RateLimitError as e:
         raise LLMError(f"{s.provider}: лимит запросов / нет денег на балансе. Уменьши параллельность.") from e
     except openai.APIStatusError as e:
         raise LLMError(f"{s.provider} API {e.status_code}: {e.message}") from e
     except openai.APIConnectionError as e:
-        raise LLMError(f"{s.provider}: нет соединения с {s.base_url}.") from e
+        raise FatalLLMError(f"{s.provider}: нет соединения с {s.base_url}.") from e
     if not r.choices:
         raise LLMError(f"{s.provider}: пустой ответ.")
     return r.choices[0].message.content or ""

@@ -8,7 +8,7 @@ from typing import Callable
 
 from .config import CEFR_LEVELS, Settings
 from .languages import LANGS, PLACEHOLDERS
-from .llm import LLMError, complete
+from .llm import FatalLLMError, LLMError, complete
 
 KINDS = ["word", "phrasal verb", "idiom", "expression", "collocation", "slang", "reference"]
 KIND_RU = {
@@ -65,7 +65,7 @@ def _parse_items(raw: str) -> list[dict]:
         data = json.loads(raw)
         if isinstance(data, dict):
             data = data.get("items", [])
-        return [x for x in data if isinstance(x, dict)]
+        return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
     except json.JSONDecodeError:
         pass
     # salvage: decode objects one by one from the first '[' (handles truncated responses)
@@ -146,8 +146,9 @@ def extract(
     lang: str = "en",
     progress: Callable[[int, int, str], None] = lambda *_: None,
     cancelled: Callable[[], bool] = lambda: False,
-) -> list[dict]:
-    chunks = _chunks(text, max(1500, settings.chunk_chars))
+) -> tuple[list[dict], list[str]]:
+    """Returns (items, errors). Non-empty errors = some fragments failed and the result is incomplete."""
+    chunks =_chunks(text, max(1500, settings.chunk_chars))
     from wordfreq import zipf_frequency
 
     system = SYSTEM.format(
@@ -170,12 +171,14 @@ def extract(
             i = futs[fut]
             try:
                 results[i] = fut.result()
+            except FatalLLMError:
+                for f in futs:
+                    f.cancel()
+                raise
             except LLMError as e:
                 errors.append(str(e))
-                if "ключ" in str(e) or "не найдена" in str(e):
-                    for f in futs:
-                        f.cancel()
-                    raise
+            except Exception as e:  # noqa: BLE001 — one odd fragment must not kill the rest
+                errors.append(f"{type(e).__name__}: {e}")
             done += 1
             progress(done, len(chunks), f"Готово {done}/{len(chunks)}")
     if not results and errors:
@@ -214,8 +217,6 @@ def extract(
             item["difficulty"] = difficulty(item)
             merged[key] = item
             order += 1
-    items = list(merged.values())
     if errors:
-        items_note = f"⚠ {len(errors)} фрагм. с ошибкой: {errors[0]}"
-        progress(len(chunks), len(chunks), items_note)
-    return items
+        errors.insert(0, f"{len(errors)} из {len(chunks)} фрагм. не обработались")
+    return list(merged.values()), errors

@@ -6,3 +6,6 @@ dist/
 openai.txt
 *.key
 vendor/
+.env
+*.db
+settings.json

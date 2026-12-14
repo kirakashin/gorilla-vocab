@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .languages import lang_from_tag
+
 SUB_EXT = {".srt", ".vtt", ".ass", ".ssa", ".txt", ".sub"}
 VIDEO_EXT = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".webm", ".ts", ".wmv"}
 
@@ -19,15 +21,18 @@ class SubtitleError(Exception):
 
 
 def _decode(raw: bytes) -> str:
-    for enc in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+    # UTF-16 only with a BOM or lots of NUL bytes — otherwise any even-length cp1252 file "decodes" as CJK garbage
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or (raw and raw.count(0) > len(raw) * 0.3):
         try:
-            text = raw.decode(enc)
-            if enc == "utf-16" and "\x00" in text:
-                continue
-            return text
+            return raw.decode("utf-16")
+        except UnicodeError:
+            pass
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return raw.decode(enc)
         except UnicodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+    return raw.decode("latin-1")
 
 
 _TIME = re.compile(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->")
@@ -126,9 +131,9 @@ def list_sources(path: str | Path) -> list[dict]:
     out: list[dict] = []
     for side in sorted(path.parent.glob(glob.escape(path.stem) + ".*")):
         if side.suffix.lower() in _SIDECAR_EXT and side != path:
-            mid = side.name[len(path.stem):-len(side.suffix)].strip(".")  # "en", "fr.forced", ""
+            mid = side.name[len(path.stem):-len(side.suffix)]  # ".en", ".fr.forced", ""
             out.append({"id": f"file:{side}", "label": f"Файл рядом: {side.name}",
-                        "lang": mid.split(".")[0].lower() if mid else "", "usable": True, "score": 20})
+                        "lang": _lang_in_name(mid), "usable": True, "score": 20})
     ffmpeg = find_ffmpeg()
     if ffmpeg:
         for st in _sub_streams(ffmpeg, path):
@@ -166,6 +171,8 @@ def _extract_from_video(path: Path, source_id: str | None) -> tuple[str, str]:
     if src["id"].startswith("file:"):
         return parse_text_file(Path(src["id"][5:])), src["lang"]
     ffmpeg = find_ffmpeg()
+    if not ffmpeg:
+        raise SubtitleError("Не найден ffmpeg — он нужен, чтобы достать субтитры из видео.")
     idx = src["id"].split(":", 1)[1]
     r = subprocess.run(
         [ffmpeg, "-v", "error", "-i", str(path), "-map", f"0:{idx}", "-f", "srt", "pipe:1"],
@@ -174,6 +181,14 @@ def _extract_from_video(path: Path, source_id: str | None) -> tuple[str, str]:
     if r.returncode != 0 or not r.stdout:
         raise SubtitleError("ffmpeg не смог извлечь субтитры:\n" + r.stderr.decode(errors="replace")[-500:])
     return "\n".join(parse_subtitles(_decode(r.stdout), ".srt")), src["lang"]
+
+
+def _lang_in_name(name: str) -> str:
+    """'Movie.2.en' -> 'en', 'Dr.Who' -> '' : only dot-separated parts that are real language tags."""
+    for part in reversed(name.lower().split(".")):
+        if lang_from_tag(part):
+            return part
+    return ""
 
 
 def parse_text_file(path: Path) -> str:
@@ -197,8 +212,7 @@ def load_any(path: str | Path, source_id: str | None = None) -> tuple[str, str]:
         text, lang = _extract_from_video(path, source_id)
     elif ext in SUB_EXT:
         text = parse_text_file(path)
-        m = re.search(r"\.([a-z]{2,3})$", path.stem.lower())  # movie.fr.srt
-        lang = m.group(1) if m else ""
+        lang = _lang_in_name(path.stem)  # movie.fr.srt
     else:
         raise SubtitleError(f"Не знаю такой формат: {ext}")
     if len(text) < 50:
