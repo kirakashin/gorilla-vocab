@@ -11,12 +11,12 @@ from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer,
                             QUrl, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QGuiApplication, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QColor, QDesktopServices, QGuiApplication, QResizeEvent, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
-                               QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QBoxLayout,
+                               QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QLayout)
 
 from . import theme as T
 from .config import CEFR_LEVELS, FILM_TOKENS_IN, FILM_TOKENS_OUT, PROVIDERS, Settings
@@ -190,6 +190,99 @@ class ElidedLabel(QLabel):
         p.setFont(self.font())
         p.drawText(self.rect(), Qt.AlignVCenter | Qt.AlignLeft,
                    QFontMetrics(self.font()).elidedText(self.text(), Qt.ElideRight, self.width()))
+
+
+class FlowLayout(QLayout):
+    """Left-to-right layout that wraps to the next line (chips in the details panel)."""
+
+    def __init__(self, spacing: int = 6):
+        super().__init__()
+        self._items = []
+        self._sp = spacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, i):
+        return self._items[i] if 0 <= i < len(self._items) else None
+
+    def takeAt(self, i):
+        return self._items.pop(i) if 0 <= i < len(self._items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._do(QRect(0, 0, w, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QSize()
+        for it in self._items:
+            size = size.expandedTo(it.minimumSize())
+        return size
+
+    def _do(self, rect, test):
+        x, y, line_h = rect.x(), rect.y(), 0
+        for it in self._items:
+            hint = it.sizeHint()
+            if x + hint.width() > rect.right() + 1 and line_h > 0:
+                x, y, line_h = rect.x(), y + line_h + self._sp, 0
+            if not test:
+                it.setGeometry(QRect(QPoint(x, y), hint))
+            x += hint.width() + self._sp
+            line_h = max(line_h, hint.height())
+        return y + line_h - rect.y()
+
+
+class ElideLabel(QLabel):
+    """QLabel (keeps stylesheet look) that elides its text to the available width; full text in the tooltip."""
+
+    def __init__(self, text: str = "", mode=Qt.ElideRight):
+        super().__init__()
+        self._mode = mode
+        self._full = ""
+        self.setMinimumWidth(40)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full = text or ""
+        self._elide()
+
+    def text(self) -> str:
+        return self._full
+
+    def sizeHint(self):
+        sh = super().sizeHint()
+        m = self.contentsMargins()
+        w = QFontMetrics(self.font()).horizontalAdvance(self._full) + m.left() + m.right() + 26
+        return QSize(min(w, self.maximumWidth()), sh.height())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._elide()
+
+    def _elide(self):
+        m = self.contentsMargins()
+        avail = max(10, self.contentsRect().width() - 4 - (24 if self.objectName() == "FilePill" else 0))
+        shown = QFontMetrics(self.font()).elidedText(self._full, self._mode, avail)
+        QLabel.setText(self, shown)
+        self.setToolTip(self._full if shown != self._full else "")
+        del m
 
 
 class StackBar(QWidget):
@@ -392,17 +485,22 @@ class Header(QFrame):
         self.home.setToolTip("На главную")
         lay.addWidget(self.home)
 
-        self.file = QLabel()
+        self.file = ElideLabel(mode=Qt.ElideMiddle)  # long release names: keep the start and the end
         self.file.setObjectName("FilePill")
         self.file.setFont(T.font(13))
+        self.file.setMaximumWidth(320)
+        self.file.setMinimumWidth(90)
+        self.file.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)  # full name if it fits, else shrink
         self.file.hide()
-        lay.addWidget(self.file)
+        lay.addWidget(self.file, 0)
         self.mode = Segmented(["Список", "Карточки"])
         self.mode.hide()
         lay.addWidget(self.mode)
-        lay.addStretch()
-        self.status = label("", 12, 400, T.MUTED)
-        lay.addWidget(self.status)
+        self.status = ElideLabel()
+        self.status.setFont(T.font(12))
+        self.status.setStyleSheet(f"color: {T.MUTED}; background: transparent;")
+        self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lay.addWidget(self.status, 1)
         self.cancel = button("Отмена", icon=None)
         self.cancel.hide()
         lay.addWidget(self.cancel)
@@ -623,7 +721,7 @@ SORT_MODES = [
     ("По алфавиту", "alpha"),
 ]
 STATUS_FILTERS = ["new", "learn", "known", "all"]
-LIST_MIN_W = 650  # the filter rows need this much; the details panel gets the rest
+LIST_MIN_W = 500  # filter rows wrap and list columns drop below this; the details panel gets the rest
 # header-click sorting: value getters (None = no value, listed last) and the first-click direction
 COLUMN_KEYS = {
     "term": lambda x: x["term"].lower(),
@@ -631,8 +729,9 @@ COLUMN_KEYS = {
     "cefr": lambda x: CEFR_LEVELS.index(x["cefr"]) if x["cefr"] in CEFR_LEVELS else None,
     "freq": lambda x: x["zipf"],
     "count": lambda x: x["count"],
+    "diff": lambda x: x.get("difficulty"),
 }
-COLUMN_DEFAULT_DESC = {"term": False, "kind": False, "cefr": True, "freq": False, "count": True}
+COLUMN_DEFAULT_DESC = {"term": False, "kind": False, "cefr": True, "freq": False, "count": True, "diff": True}
 
 
 class WordsModel(QAbstractListModel):
@@ -748,9 +847,39 @@ def draw_status_icon(p: QPainter, r: QRect, st: str):
     p.restore()
 
 
+# Columns right of the term: (key, title, width). When the list is narrow they are dropped in DROP_ORDER,
+# so the word + translation always keep at least TERM_MIN px.
+LIST_COLS = [("kind", "ТИП", 104), ("diff", "СЛОЖН.", 54), ("cefr", "CEFR", 40), ("freq", "В ЯЗЫКЕ", 64),
+             ("count", "В ФИЛЬМЕ", 66)]
+COL_TITLES = {"term": "СЛОВО / ВЫРАЖЕНИЕ", **{k: t for k, t, _ in LIST_COLS}}
+COL_TIPS = {"diff": "Сложность 0–10: уровень CEFR + насколько слово редкое",
+            "freq": "Насколько слово распространено в языке вообще (для выражений — нет данных)",
+            "count": "Сколько раз встречается в этом фильме"}
+DROP_ORDER = ["freq", "diff", "count", "kind"]
+COL_GAP, TERM_MIN, TERM_X = 12, 170, 46
+
+
+def col_layout(left: int, right: int) -> dict[str, tuple[int, int]]:
+    """{key: (x, width)} of the visible columns for a row spanning [left, right]; 'term' gets the rest."""
+    x0 = left + TERM_X
+    cols, drop = list(LIST_COLS), list(DROP_ORDER)
+    while True:
+        term_w = right - x0 - sum(w + COL_GAP for _, _, w in cols)
+        if term_w >= TERM_MIN or not drop:
+            break
+        gone = drop.pop(0)
+        cols = [c for c in cols if c[0] != gone]
+    out = {"term": (x0, max(40, term_w))}
+    x = right
+    for key, _, w in reversed(cols):
+        x -= w
+        out[key] = (x, w)
+        x -= COL_GAP
+    return out
+
+
 class WordDelegate(QStyledItemDelegate):
     H = 58
-    COLS = (110, 44, 72, 40)  # kind, cefr, freq, count
 
     def sizeHint(self, opt, idx):
         return QSize(200, self.H)
@@ -767,73 +896,73 @@ class WordDelegate(QStyledItemDelegate):
             p.fillRect(QRect(r.left(), r.top(), 3, r.height()), QColor(T.ACCENT))
         p.setPen(QColor(T.ROW_LINE))
         p.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+        draw_status_icon(p, QRect(r.left() + 16, r.center().y() - 9, 18, 18), st)
+        cols = col_layout(r.left(), r.right() - 16)
+        full = QRect(0, r.top(), 0, r.height())
 
-        x = r.left() + 16
-        draw_status_icon(p, QRect(x, r.center().y() - 9, 18, 18), st)
-        x += 30
-        gap = 12
-        right = r.right() - 16
-        kind_w, cefr_w, freq_w, cnt_w = self.COLS
-        cnt_x = right - cnt_w
-        freq_x = cnt_x - gap - freq_w
-        cefr_x = freq_x - gap - cefr_w
-        kind_x = cefr_x - gap - kind_w
-        term_w = kind_x - gap - x
-
+        x, term_w = cols["term"]
         dim = st in (STATUS_KNOWN, STATUS_IGNORE)
         f1 = T.head_font(15, 600)
         p.setFont(f1)
         p.setPen(QColor(T.FAINT if dim else T.TEXT))
-        fm = QFontMetrics(f1)
         p.drawText(QRect(x, r.top() + 9, term_w, 20), Qt.AlignLeft | Qt.AlignVCenter,
-                   fm.elidedText(it["term"], Qt.ElideRight, term_w))
+                   QFontMetrics(f1).elidedText(it["term"], Qt.ElideRight, term_w))
         f2 = T.font(13)
         p.setFont(f2)
         p.setPen(QColor(T.MUTED))
         p.drawText(QRect(x, r.top() + 30, term_w, 18), Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetrics(f2).elidedText(it["translation"], Qt.ElideRight, term_w))
 
-        # kind chip
-        bg, fg = kind_chip_colors(it["kind"])
-        kt = KIND_RU.get(it["kind"], it["kind"])
-        fk = T.font(12, 500)
-        tw = QFontMetrics(fk).horizontalAdvance(kt) + 16
-        chip_r = QRectF(kind_x, r.center().y() - 11, min(tw, kind_w), 22)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(bg))
-        p.drawRoundedRect(chip_r, 6, 6)
-        p.setFont(fk)
-        p.setPen(QColor(fg))
-        p.drawText(chip_r, Qt.AlignCenter, kt)
-        # cefr
-        p.setFont(T.font(12, 700))
-        p.setPen(QColor(T.TEXT))
-        p.drawText(QRect(cefr_x, r.top(), cefr_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, it["cefr"] or "—")
-        # frequency bars
-        n = freq_bars(it["zipf"])
-        if it["zipf"] is None:
-            p.setPen(QColor(T.FAINT))
-            p.setFont(T.font(12))
-            p.drawText(QRect(freq_x, r.top(), freq_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, "—")
-        else:
-            base = r.center().y() + 7
-            for k in range(5):
-                h = 6 + k * 2
-                p.fillRect(QRect(freq_x + k * 8, base - h, 5, h), QColor(T.ACCENT if k < n else T.BAR_EMPTY))
-        # count
-        p.setFont(T.font(13))
-        p.setPen(QColor(T.TEXT2))
-        p.drawText(QRect(cnt_x, r.top(), cnt_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, str(it["count"]))
+        if "kind" in cols:
+            kx, kw = cols["kind"]
+            bg, fg = kind_chip_colors(it["kind"])
+            kt = KIND_RU.get(it["kind"], it["kind"])
+            fk = T.font(12, 500)
+            chip_r = QRectF(kx, r.center().y() - 11, min(QFontMetrics(fk).horizontalAdvance(kt) + 16, kw), 22)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(bg))
+            p.drawRoundedRect(chip_r, 6, 6)
+            p.setFont(fk)
+            p.setPen(QColor(fg))
+            p.drawText(chip_r, Qt.AlignCenter, QFontMetrics(fk).elidedText(kt, Qt.ElideRight, kw - 8))
+        if "diff" in cols:
+            dx, dw = cols["diff"]
+            d = min(10.0, it.get("difficulty", 0) or 0)
+            p.setFont(T.font(13, 600))
+            p.setPen(QColor(T.LEARN_NUM if d >= 7 else T.TEXT2))
+            p.drawText(full.adjusted(dx, 0, dx + dw, 0), Qt.AlignLeft | Qt.AlignVCenter, f"{d:.1f}")
+        if "cefr" in cols:
+            cx, cw = cols["cefr"]
+            p.setFont(T.font(12, 700))
+            p.setPen(QColor(T.TEXT))
+            p.drawText(full.adjusted(cx, 0, cx + cw, 0), Qt.AlignLeft | Qt.AlignVCenter, it["cefr"] or "—")
+        if "freq" in cols:
+            fx, fw = cols["freq"]
+            if it["zipf"] is None:
+                p.setPen(QColor(T.FAINT))
+                p.setFont(T.font(12))
+                p.drawText(full.adjusted(fx, 0, fx + fw, 0), Qt.AlignLeft | Qt.AlignVCenter, "—")
+            else:
+                n, base = freq_bars(it["zipf"]), r.center().y() + 7
+                for k in range(5):
+                    h = 6 + k * 2
+                    p.fillRect(QRect(fx + k * 8, base - h, 5, h), QColor(T.ACCENT if k < n else T.BAR_EMPTY))
+        if "count" in cols:
+            nx, nw = cols["count"]
+            p.setFont(T.font(13))
+            p.setPen(QColor(T.TEXT2))
+            p.drawText(full.adjusted(nx, 0, nx + nw, 0), Qt.AlignLeft | Qt.AlignVCenter, f"× {it['count']}")
         p.restore()
 
 
 class ListHeader(QWidget):
-    """Column titles; click = sort by that column, click again = reverse."""
+    """Column titles aligned with the rows; click = sort by that column, click again = reverse."""
 
     sort_clicked = Signal(str)
 
-    def __init__(self):
+    def __init__(self, view: QListView):
         super().__init__()
+        self.view = view
         self.setFixedHeight(34)
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
@@ -841,16 +970,11 @@ class ListHeader(QWidget):
         self._hover: str | None = None
 
     def columns(self) -> list[tuple[str, str, int, int]]:
-        r = self.rect()
-        kind_w, cefr_w, freq_w, cnt_w = WordDelegate.COLS
-        gap, right = 12, r.right() - 16 - 10  # scrollbar room
-        cnt_x = right - cnt_w
-        freq_x = cnt_x - gap - freq_w
-        cefr_x = freq_x - gap - cefr_w
-        kind_x = cefr_x - gap - kind_w
-        return [("term", "СЛОВО / ВЫРАЖЕНИЕ", r.left() + 46, kind_x - gap - (r.left() + 46)),
-                ("kind", "ТИП", kind_x, kind_w), ("cefr", "CEFR", cefr_x, cefr_w),
-                ("freq", "ЧАСТОТА", freq_x, freq_w), ("count", "×", cnt_x, cnt_w + 10)]
+        vp = self.view.viewport()
+        left = vp.mapTo(self.window(), QPoint(0, 0)).x() - self.mapTo(self.window(), QPoint(0, 0)).x()
+        lay = col_layout(left, left + vp.width() - 1 - 16)
+        order = ["term"] + [k for k, _, _ in LIST_COLS]
+        return [(k, COL_TITLES[k], *lay[k]) for k in order if k in lay]
 
     def _col_at(self, x: int) -> str | None:
         for key, _, cx, w in self.columns():
@@ -867,16 +991,15 @@ class ListHeader(QWidget):
         for key, title, x, w in self.columns():
             on = self.active is not None and self.active[0] == key
             if on:
-                title += "  ↓" if self.active[1] else "  ↑"
+                title += " ↓" if self.active[1] else " ↑"
             p.setPen(QColor(T.TEXT if on or key == self._hover else T.MUTED))
-            p.drawText(QRect(x, 0, w, r.height()), Qt.AlignLeft | Qt.AlignVCenter,
-                       fm.elidedText(title, Qt.ElideRight, w))
+            p.drawText(QRect(x, 0, w + 10, r.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                       fm.elidedText(title, Qt.ElideRight, w + 10))
 
     def mouseMoveEvent(self, e):
         col = self._col_at(round(e.position().x()))
         if col != self._hover:
             self._hover = col
-            self.setToolTip("Сортировать по этой колонке, ещё клик — в обратную сторону" if col else "")
             self.update()
 
     def leaveEvent(self, e):
@@ -913,8 +1036,7 @@ class DetailPanel(QFrame):
         lay.setContentsMargins(22, 22, 22, 22)
         lay.setSpacing(16)
 
-        self.chips = QHBoxLayout()
-        self.chips.setSpacing(6)
+        self.chips = FlowLayout(6)
         lay.addLayout(self.chips)
         self.term = label("", 30, 700, wrap=True, head=True)
         self.term.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -975,8 +1097,9 @@ class DetailPanel(QFrame):
             self.chips.addWidget(chip(it["cefr"], T.CHIP_BG, T.TEXT, weight=700))
         self.chips.addWidget(chip(f"× {it['count']} в фильме", T.CHIP_BG, T.TEXT2, weight=400))
         if it.get("zipf") is not None:
-            self.chips.addWidget(chip(freq_label(it["zipf"]), T.CHIP_BG, T.TEXT2, weight=400))
-        self.chips.addStretch()
+            self.chips.addWidget(chip("в языке: " + freq_label(it["zipf"]), T.CHIP_BG, T.TEXT2, weight=400))
+        self.chips.addWidget(chip(f"сложность {min(10.0, it.get('difficulty', 0) or 0):.1f}", T.CHIP_BG, T.TEXT2,
+                                  weight=400))
         self.term.setText(it["term"])
         self.tr.setText(it["translation"])
         self.meaning.setText(it["meaning"])
@@ -1051,18 +1174,23 @@ class ListPage(QWidget):
         self.sort = QComboBox()
         for t, k in SORT_MODES:
             self.sort.addItem(t, k)
-        self.kind.setFixedWidth(140)
-        self.sort.setFixedWidth(180)
+        self.kind.setFixedWidth(130)
+        self.sort.setFixedWidth(170)
         sb.setMinimumWidth(160)
         self.status.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         top = hbox(sb, self.kind, self.sort, spacing=10)
         top.setStretch(0, 1)
         cl.addLayout(top)
 
-        lv = QHBoxLayout()
+        # status switch + level pills: one row, or two rows when the list is narrow (see resizeEvent)
+        self.lv_row = QBoxLayout(QBoxLayout.LeftToRight)
+        self.lv_row.setSpacing(8)
+        self.lv_row.addWidget(self.status, 0, Qt.AlignLeft)
+        self.lv_row.addStretch()
+        levels = QWidget()
+        lv = QHBoxLayout(levels)
+        lv.setContentsMargins(0, 0, 0, 0)
         lv.setSpacing(6)
-        lv.addWidget(self.status)
-        lv.addStretch()
         lv.addWidget(label("Уровень", 12, 400, T.MUTED))
         self.level_btns: list[QPushButton] = []
         for lvl in CEFR_LEVELS:
@@ -1076,20 +1204,24 @@ class ListPage(QWidget):
             b.clicked.connect(lambda _=False, lvl=lvl: self.set_level(lvl))
             lv.addWidget(b)
             self.level_btns.append(b)
-        cl.addLayout(lv)
-        self.summary = label("", 12, 400, T.MUTED)
+        self.levels = levels
+        self.lv_row.addWidget(levels, 0, Qt.AlignLeft)
+        cl.addLayout(self.lv_row)
+        self.summary = ElideLabel()
+        self.summary.setFont(T.font(12))
+        self.summary.setStyleSheet(f"color: {T.MUTED}; background: transparent;")
 
         panel = QFrame()
         panel.setObjectName("Panel")
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(1, 1, 1, 1)
         pl.setSpacing(0)
-        self.head = head = ListHeader()
+        self.view = QListView()
+        self.head = head = ListHeader(self.view)
         head.setAttribute(Qt.WA_StyledBackground, True)
         head.setStyleSheet(f"background: {T.SIDEBAR};")
         pl.addWidget(head)
         pl.addWidget(hline())
-        self.view = QListView()
         self.view.setObjectName("Words")
         self.view.setStyleSheet("QListView#Words { border: none; border-radius: 0; }")
         self.view.setModel(model)
@@ -1105,9 +1237,21 @@ class ListPage(QWidget):
         self.empty.setAlignment(Qt.AlignCenter)
         keys = label("1 знаю · 2 учу · 3 игнор · 0 сброс · Enter — словарь", 12, 400, T.MUTED)
         keys.setToolTip("↑↓ — навигация, Shift/Ctrl — выделить несколько, правый клик — меню и словари")
-        cl.addLayout(hbox(self.summary, "stretch", keys))
+        foot = QHBoxLayout()
+        foot.addWidget(self.summary, 1)
+        foot.addWidget(keys)
+        cl.addLayout(foot)
         self.min_level = ""
         self.view.selectionModel().currentChanged.connect(lambda *_: self.selection_changed.emit())
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        center = self.split.widget(0).width() - 40
+        need = self.status.sizeHint().width() + self.levels.sizeHint().width() + 24
+        want = QBoxLayout.TopToBottom if center < need else QBoxLayout.LeftToRight
+        if self.lv_row.direction() != want:
+            self.lv_row.setDirection(want)
+        self.head.update()
 
     def set_level(self, lvl: str):
         # pills = "from level X": clicking the lowest active pill again shows all levels
@@ -1740,7 +1884,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Gorilla — словарь фильма")
         self.setWindowIcon(app_icon())
         self.resize(1320, 840)
-        self.setMinimumSize(1180, 700)
+        self.setMinimumSize(940, 620)
         self.setAcceptDrops(True)
 
         root = QWidget()
@@ -1802,7 +1946,8 @@ class MainWindow(QMainWindow):
         lp.sort.currentIndexChanged.connect(self.sort_changed)
         lp.head.sort_clicked.connect(self.header_sort)
         self._split_save = QTimer(self, singleShot=True, interval=400, timeout=self.save_split)
-        lp.split.splitterMoved.connect(lambda *_: self._split_save.start())
+        lp.split.splitterMoved.connect(lambda *_: (self._split_save.start(), lp.resizeEvent(QResizeEvent(
+            lp.size(), lp.size()))))
         lp.selection_changed.connect(self.show_detail)
         lp.view.customContextMenuRequested.connect(self.list_menu)
         lp.view.doubleClicked.connect(lambda _: self.open_dict())
@@ -1837,6 +1982,11 @@ class MainWindow(QMainWindow):
         self.header.mode.hide()
         self.header.export.hide()
         self.header.file.hide()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        # narrow window (laptop, portrait monitor): hide the library column; it's on the start screen too
+        self.sidebar.setVisible(self.width() >= 1260)
 
     def save_split(self):
         w = self.listp.split.sizes()[1]
@@ -2065,7 +2215,8 @@ class MainWindow(QMainWindow):
             self.listp.status.set_index(3)
             self.model.flt["status"] = "all"
         self.model.rebuild()
-        self.header.file.setText("  " + self.film["title"])
+        self.header.file.setText(self.film["title"])
+        self.header.file.updateGeometry()
         self.refresh_library()
         self.show_work()
         self.set_mode(0)

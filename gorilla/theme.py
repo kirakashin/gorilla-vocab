@@ -39,7 +39,7 @@ DARK = {
     "LEARN_TINT": "#33291A", "LEARN_BORDER": "#5E4A25", "LEARN_HOVER": "#3D3120",
     "IGNORE": "#6E7871", "HIGHLIGHT": "#4E4123", "SEG_BG": "#222724", "CHIP_BG": "#252A27",
     "HOVER": "#20251F", "BAR_EMPTY": "#2F3631", "DROP_BORDER": "#3F4A43",
-    "SCROLL": "#3A423D", "SCROLL_HOVER": "#4D5650", "TIP_BG": "#E7ECE8", "TIP_TEXT": "#131614",
+    "SCROLL": "#3A423D", "SCROLL_HOVER": "#4D5650", "TIP_BG": "#2B322D", "TIP_TEXT": "#E7ECE8",
 }
 # kind -> (background, text) for chips
 KIND_LIGHT = {
@@ -118,7 +118,7 @@ def build_qss() -> str:
     return """
 * {{ color: {TEXT}; }}
 QMainWindow, #Root, QDialog, QMessageBox, QInputDialog {{ background: {BG}; }}
-QToolTip {{ background: {TIP_BG}; color: {TIP_TEXT}; border: none; padding: 6px 8px; border-radius: 6px; }}
+QToolTip {{ background-color: {TIP_BG}; color: {TIP_TEXT}; border: 1px solid {BORDER_STRONG}; padding: 5px 8px; }}
 
 #Header {{ background: {SURFACE}; border-bottom: 1px solid {BORDER}; }}
 #FilePill {{ background: {CHIP_BG}; border-radius: 8px; padding: 6px 12px; color: {TEXT2}; }}

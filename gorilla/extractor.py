@@ -123,7 +123,7 @@ def difficulty(item: dict) -> float:
         rarity = 3.0 if item.get("kind") in ("idiom", "slang", "reference") else 2.2
     else:
         rarity = max(0.0, 7.0 - zipf)  # zipf ~7 'the', ~3 rare, ~1 very rare
-    return round(lvl * 1.1 + rarity * 0.6, 2)
+    return round(min(10.0, lvl * 1.1 + rarity * 0.6), 2)
 
 
 def freq_label(zipf: float | None) -> str:
