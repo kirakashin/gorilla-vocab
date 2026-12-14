@@ -1,212 +1,315 @@
-"""Qt GUI: list view + flash cards + settings."""
+"""Qt GUI (design from the mockups): start screen + library, word list with details, cards, AI settings."""
 from __future__ import annotations
 
 import csv
+import html
 import random
 import re
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
-from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QInputDialog, QSpinBox, QStackedWidget, QTableView, QTabWidget, QToolBar, QVBoxLayout, QWidget,
-)
+from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer,
+                            QUrl, Signal)
+from PySide6.QtGui import (QColor, QDesktopServices, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
+                           QPixmap, QPolygonF, QShortcut)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from .config import CEFR_LEVELS, PROVIDERS, Settings, model_label
+from . import theme as T
+from .config import CEFR_LEVELS, FILM_TOKENS_IN, FILM_TOKENS_OUT, PROVIDERS, Settings
 from .extractor import KIND_RU, KINDS, extract, freq_label
-from .languages import LANGS, UI_NAMES, detect, lang_from_tag, links
+from .languages import LANGS, PLACEHOLDERS, UI_NAMES, detect, lang_from_tag, links
 from .llm import LLMError, ping, preload
-from .storage import STATUS_IGNORE, STATUS_KNOWN, STATUS_LEARN, STATUS_NEW, STATUS_RU, Store
+from .storage import STATUS_IGNORE, STATUS_KNOWN, STATUS_LEARN, STATUS_NEW, Store
 from .subtitles import SUB_EXT, VIDEO_EXT, SubtitleError, list_sources, load_any
 
-def app_icon() -> QIcon:
-    pm = QPixmap(256, 256)
-    pm.fill(Qt.transparent)
-    p = QPainter(pm)
-    f = QFont("Segoe UI Emoji")
-    f.setPixelSize(200)
-    p.setFont(f)
-    p.drawText(pm.rect(), Qt.AlignCenter, "🦍")
-    p.end()
-    return QIcon(pm)
+NATIVE_LANGS = ["Russian", "Ukrainian", "Kazakh", "Belarusian", "German", "Spanish", "Polish", "Turkish"]
+NATIVE_RU = {"Russian": "Русский", "Ukrainian": "Українська", "Kazakh": "Қазақша", "Belarusian": "Беларуская",
+             "German": "Deutsch", "Spanish": "Español", "Polish": "Polski", "Turkish": "Türkçe"}
+
+
+# ================================================================ helpers
+def plural(n: int, one: str, few: str, many: str) -> str:
+    n10, n100 = n % 10, n % 100
+    w = one if n10 == 1 and n100 != 11 else few if 2 <= n10 <= 4 and not 12 <= n100 <= 14 else many
+    return f"{n} {w}"
 
 
 def open_url(url: str) -> None:
     QDesktopServices.openUrl(QUrl(url))
 
 
-# ---------------------------------------------------------------- model
-COLS = ["Статус", "Слово / выражение", "Тип", "CEFR", "Сложн.", "Частотность", "× в фильме",
-        "Перевод", "Значение", "Пример"]
-C_STATUS, C_TERM, C_KIND, C_CEFR, C_DIFF, C_FREQ, C_COUNT, C_TR, C_MEAN, C_EX = range(len(COLS))
+def glyph_icon(name: str, color: str = T.TEXT, px: int = 16) -> QIcon:
+    pm = QPixmap(px * 2, px * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setFont(T.icon_font(px))
+    p.setPen(QColor(color))
+    p.drawText(QRect(0, 0, px, px), Qt.AlignCenter, T.ICON[name])
+    p.end()
+    return QIcon(pm)
 
 
-class ItemsModel(QAbstractTableModel):
-    def __init__(self, store: Store):
+def app_icon() -> QIcon:
+    pm = QPixmap(256, 256)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setBrush(QColor(T.ACCENT))
+    p.setPen(Qt.NoPen)
+    p.drawRoundedRect(QRectF(8, 8, 240, 240), 56, 56)
+    f = T.font(150, 700, ["Segoe UI Emoji"])
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignCenter, "🦍")
+    p.end()
+    return QIcon(pm)
+
+
+def label(text: str = "", px: int = 13, weight: int = 400, color: str | None = None, wrap: bool = False,
+          head: bool = False) -> QLabel:
+    lb = QLabel(text)
+    lb.setFont(T.head_font(px, weight) if head else T.font(px, weight))
+    if color:
+        lb.setStyleSheet(f"color: {color}; background: transparent;")
+    lb.setWordWrap(wrap)
+    return lb
+
+
+def section(text: str) -> QLabel:
+    lb = label(text.upper(), 11, 600, T.MUTED)
+    return lb
+
+
+def button(text: str, kind: str = "", icon: str | None = None, icon_color: str | None = None,
+           height: int | None = None) -> QPushButton:
+    b = QPushButton(text)
+    if kind:
+        b.setProperty("kind", kind)
+    if icon:
+        col = icon_color or ("#FFFFFF" if kind == "primary" else T.TEXT2)
+        b.setIcon(glyph_icon(icon, col, 14))
+        b.setIconSize(QSize(14, 14))
+    if height:
+        b.setMinimumHeight(height)
+    b.setCursor(Qt.PointingHandCursor)
+    return b
+
+
+def chip(text: str, bg: str, fg: str, px: int = 12, weight: int = 500) -> QLabel:
+    lb = QLabel(text)
+    lb.setFont(T.font(px, weight))
+    lb.setStyleSheet(f"background: {bg}; color: {fg}; border-radius: 6px; padding: 3px 8px;")
+    lb.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
+    return lb
+
+
+def kind_chip_colors(kind: str) -> tuple[str, str]:
+    return T.KIND_COLORS.get(kind, T.KIND_COLORS["word"])
+
+
+def repolish(w: QWidget) -> None:
+    w.style().unpolish(w)
+    w.style().polish(w)
+
+
+def freq_bars(zipf: float | None) -> int:
+    if zipf is None:
+        return 0
+    return 1 if zipf < 2.5 else 2 if zipf < 3.5 else 3 if zipf < 4.5 else 4 if zipf < 5.5 else 5
+
+
+_ART = re.compile(r"^(?:(?:le|la|les|un|une|der|die|das|ein|eine|el|los|las|il|lo|gli|os|as|the|to)\s+|l')", re.I)
+
+
+def highlight(example: str, term: str) -> str:
+    """HTML of the example line with the term (or its first word's stem) highlighted."""
+    ex = html.escape(example)
+    base = re.sub(rf"\b({PLACEHOLDERS})\b", "", term.replace("’", "'"), flags=re.I)
+    base = _ART.sub("", re.sub(r"\s+", " ", base).strip())
+    words = [w for w in re.findall(r"[\w']+", base) if w]
+    if not words:
+        return ex
+    stems = [re.escape(w[:max(3, len(w) - 2)]) for w in words]
+    pats = [r"\b" + r"\w*\W+(?:\w+\W+){0,2}?".join(stems) + r"\w*", r"\b" + stems[0] + r"\w*"]
+    for pat in pats:
+        m = re.search(pat, ex.replace("&#x27;", "'"), flags=re.I)
+        if m:
+            src = ex.replace("&#x27;", "'")
+            return (src[:m.start()] + f"<span style='background:{T.HIGHLIGHT}; font-style:normal; font-weight:600'>"
+                    + src[m.start():m.end()] + "</span>" + src[m.end():])
+    return ex
+
+
+def film_stats(items: list[dict] | None, statuses: dict[str, str]) -> dict:
+    if items is None:
+        return {"total": 0, "known": 0, "learn": 0, "ignore": 0, "new": 0, "analyzed": False}
+    st = [statuses.get(it["key"], STATUS_NEW) for it in items]
+    known, learn, ign = st.count(STATUS_KNOWN), st.count(STATUS_LEARN), st.count(STATUS_IGNORE)
+    return {"total": len(items), "known": known, "learn": learn, "ignore": ign,
+            "new": len(items) - known - learn - ign, "analyzed": True}
+
+
+def cost_hint(model: str, preset: dict) -> str:
+    for m in preset["models"]:
+        if m[0] == model:
+            if not (m[3] or m[4]):
+                return "бесплатно"
+            return f"≈ ${(FILM_TOKENS_IN * m[3] + FILM_TOKENS_OUT * m[4]) / 1e6:.2f} за фильм"
+    return ""
+
+
+# ================================================================ small widgets
+class ElidedLabel(QLabel):
+    def __init__(self, text="", px=13, weight=400, color=T.TEXT):
+        super().__init__(text)
+        self.setFont(T.font(px, weight))
+        self._color = color
+        self.setMinimumWidth(10)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setPen(QColor(self._color))
+        p.setFont(self.font())
+        p.drawText(self.rect(), Qt.AlignVCenter | Qt.AlignLeft,
+                   QFontMetrics(self.font()).elidedText(self.text(), Qt.ElideRight, self.width()))
+
+
+class StackBar(QWidget):
+    """Thin rounded bar made of colored segments: [(fraction, color), ...]."""
+
+    def __init__(self, height=6):
         super().__init__()
-        self.store = store
-        self.items: list[dict] = []
-        self.status: dict[str, str] = {}
+        self.setFixedHeight(height)
+        self.segments: list[tuple[float, str]] = []
 
-    def set_items(self, items: list[dict]) -> None:
-        self.beginResetModel()
-        self.items = items
-        self.status = self.store.statuses()
-        for it in self.items:
-            it.setdefault("rand", random.random())
-        self.endResetModel()
+    def set_segments(self, segs):
+        self.segments = segs
+        self.update()
 
-    def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.items)
-
-    def columnCount(self, parent=QModelIndex()):
-        return len(COLS)
-
-    def headerData(self, s, o, role=Qt.DisplayRole):
-        if o == Qt.Horizontal and role == Qt.DisplayRole:
-            return COLS[s]
-        return None
-
-    def st(self, it: dict) -> str:
-        return self.status.get(it["key"], STATUS_NEW)
-
-    def data(self, idx, role=Qt.DisplayRole):
-        it = self.items[idx.row()]
-        c = idx.column()
-        st = self.st(it)
-        if role == Qt.DisplayRole:
-            return {
-                C_STATUS: STATUS_RU[st],
-                C_TERM: it["term"],
-                C_KIND: KIND_RU.get(it["kind"], it["kind"]),
-                C_CEFR: it["cefr"],
-                C_DIFF: f"{it['difficulty']:.1f}",
-                C_FREQ: freq_label(it["zipf"]) + (f" ({it['zipf']:.1f})" if it["zipf"] is not None else ""),
-                C_COUNT: str(it["count"]),
-                C_TR: it["translation"],
-                C_MEAN: it["meaning"] + (f"  [{it['note']}]" if it.get("note") else ""),
-                C_EX: it["example"],
-            }[c]
-        if role == Qt.UserRole:  # sort key
-            return {
-                C_STATUS: st, C_TERM: it["term"].lower(), C_KIND: it["kind"], C_CEFR: it["cefr"] or "Z",
-                C_DIFF: it["difficulty"], C_FREQ: 99 if it["zipf"] is None else it["zipf"], C_COUNT: it["count"], C_TR: it["translation"],
-                C_MEAN: it["meaning"], C_EX: it["order"],
-            }[c]
-        if role == Qt.ToolTipRole:
-            parts = [f"<b>{it['term']}</b> — {it['translation']}", it["meaning"]]
-            if it.get("note"):
-                parts.append(f"<i>{it['note']}</i>")
-            parts.append(f"«{it['example']}»")
-            return "<br>".join(parts)
-        if role == Qt.FontRole:
-            f = QFont()
-            if c == C_TERM:
-                f.setBold(True)
-            if st == STATUS_IGNORE:
-                f.setItalic(True)
-            return f
-        if role == Qt.ForegroundRole and st in (STATUS_KNOWN, STATUS_IGNORE):
-            return QColor(140, 140, 140)
-        if role == Qt.BackgroundRole and st == STATUS_LEARN:
-            return QColor(255, 200, 60, 60)
-        return None
-
-    def set_status(self, rows: list[int], status: str, source: str) -> None:
-        for r in rows:
-            it = self.items[r]
-            self.store.set_status(it, status, source)
-            if status == STATUS_NEW:
-                self.status.pop(it["key"], None)
-            else:
-                self.status[it["key"]] = status
-            self.dataChanged.emit(self.index(r, 0), self.index(r, len(COLS) - 1))
-
-    def reshuffle(self):
-        for it in self.items:
-            it["rand"] = random.random()
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(self.rect())
+        path = QPainterPath()
+        path.addRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setClipPath(path)
+        p.fillRect(r, QColor(T.BORDER))
+        x = 0.0
+        for frac, col in self.segments:
+            w = r.width() * max(0.0, min(1.0, frac))
+            p.fillRect(QRectF(x, 0, w, r.height()), QColor(col))
+            x += w
 
 
-SORT_MODES = [
-    ("Сложные сверху", "diff_desc"),
-    ("Простые сверху", "diff_asc"),
-    ("Редкие слова сверху", "rare"),
-    ("Как в фильме", "order"),
-    ("Чаще в фильме", "count"),
-    ("Перемешать", "shuffle"),
-    ("По алфавиту", "alpha"),
-]
+class Clickable(QFrame):
+    clicked = Signal()
+
+    def __init__(self, name: str):
+        super().__init__()
+        self.setObjectName(name)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        super().mouseReleaseEvent(e)
 
 
-class Proxy(QSortFilterProxyModel):
+class Segmented(QFrame):
+    changed = Signal(int)
+
+    def __init__(self, labels: list[str]):
+        super().__init__()
+        self.setObjectName("Seg")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(2)
+        self.group = QButtonGroup(self)
+        self.buttons: list[QPushButton] = []
+        for i, t in enumerate(labels):
+            b = QPushButton(t)
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFont(T.font(13))
+            self.group.addButton(b, i)
+            lay.addWidget(b)
+            self.buttons.append(b)
+        self.buttons[0].setChecked(True)
+        self.group.idClicked.connect(self.changed.emit)
+
+    def set_labels(self, labels):
+        for b, t in zip(self.buttons, labels):
+            b.setText(t)
+
+    def index(self) -> int:
+        return self.group.checkedId()
+
+    def set_index(self, i: int):
+        self.buttons[i].setChecked(True)
+
+
+class Radio(QWidget):
     def __init__(self):
         super().__init__()
-        self.hide_known = True
-        self.search = ""
-        self.kind = ""
-        self.min_level = ""
-        self.only_learn = False
-        self.mode = "diff_desc"
-        self.setSortRole(Qt.UserRole)
+        self.setFixedSize(18, 18)
+        self.on = False
 
-    def m(self) -> ItemsModel:
-        return self.sourceModel()
-
-    def filterAcceptsRow(self, row, parent):
-        m = self.m()
-        it = m.items[row]
-        st = m.st(it)
-        if self.only_learn and st != STATUS_LEARN:
-            return False
-        if self.hide_known and st in (STATUS_KNOWN, STATUS_IGNORE):
-            return False
-        if self.kind and it["kind"] != self.kind:
-            return False
-        if self.min_level and it["cefr"] and CEFR_LEVELS.index(it["cefr"]) < CEFR_LEVELS.index(self.min_level):
-            return False
-        if self.search:
-            s = self.search
-            if s not in it["term"].lower() and s not in it["translation"].lower() and s not in it["example"].lower():
-                return False
-        return True
-
-    def lessThan(self, l, r):
-        if self.mode == "column":
-            return super().lessThan(l, r)
-        a, b = self.m().items[l.row()], self.m().items[r.row()]
-        key = {
-            "diff_desc": lambda x: -x["difficulty"],
-            "diff_asc": lambda x: x["difficulty"],
-            "rare": lambda x: 99 if x["zipf"] is None else x["zipf"],
-            "order": lambda x: x["order"],
-            "count": lambda x: -x["count"],
-            "shuffle": lambda x: x["rand"],
-            "alpha": lambda x: x["term"].lower(),
-        }[self.mode]
-        return key(a) < key(b)
-
-    def refilter(self):
-        self.invalidateFilter()
-
-    def resort(self):
-        self.invalidate()
-        self.sort(0 if self.mode != "column" else self.sortColumn(), Qt.AscendingOrder)
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self.on:
+            p.setPen(QPen(QColor(T.ACCENT), 6))
+            p.drawEllipse(QRectF(3, 3, 12, 12))
+        else:
+            p.setPen(QPen(QColor(T.IGNORE), 2))
+            p.drawEllipse(QRectF(1, 1, 16, 16))
 
 
-# ---------------------------------------------------------------- worker
+def hline() -> QFrame:
+    f = QFrame()
+    f.setFixedHeight(1)
+    f.setStyleSheet(f"background: {T.ROW_LINE}; border: none;")
+    return f
+
+
+def hbox(*widgets, spacing=8, margins=(0, 0, 0, 0)) -> QHBoxLayout:
+    lay = QHBoxLayout()
+    lay.setSpacing(spacing)
+    lay.setContentsMargins(*margins)
+    for w in widgets:
+        if w == "stretch":
+            lay.addStretch()
+        elif isinstance(w, QWidget):
+            lay.addWidget(w)
+        else:
+            lay.addLayout(w)
+    return lay
+
+
+def clear_layout(lay):
+    while lay.count():
+        it = lay.takeAt(0)
+        if it.widget():
+            it.widget().deleteLater()
+        elif it.layout():
+            clear_layout(it.layout())
+
+
+# ================================================================ worker
 class AnalyzeWorker(QThread):
     progress = Signal(int, int, str)
-    done = Signal(list, bool)  # items, from_cache
+    done = Signal(list, bool, str, str, str)  # items, from_cache, lang, text_hash, params
     failed = Signal(str)
 
     def __init__(self, path: str, settings: Settings, store: Store, force: bool, source_id: str | None = None):
         super().__init__()
         self.path, self.settings, self.store, self.force = path, settings, store, force
         self.source_id = source_id
-        self.lang = "en"
         self._cancel = False
 
     def cancel(self):
@@ -217,240 +320,824 @@ class AnalyzeWorker(QThread):
             self.progress.emit(0, 0, "Читаю субтитры…")
             text, tag = load_any(self.path, self.source_id)
             s = self.settings
-            if s.source_language in LANGS:
-                self.lang = s.source_language
-            else:
-                self.lang = lang_from_tag(tag) or detect(text)
+            lang = s.source_language if s.source_language in LANGS else (lang_from_tag(tag) or detect(text))
             h = self.store.text_hash(text)
-            params = f"v3|{self.lang}|{s.provider}|{s.model}|{s.native_language}|{s.min_level}"
+            params = f"v3|{lang}|{s.provider}|{s.model}|{s.native_language}|{s.min_level}"
             if not self.force:
                 cached = self.store.get_cache(h, params)
                 if cached is not None:
-                    self.done.emit(cached, True)
+                    self.done.emit(cached, True, lang, h, params)
                     return
-            n_words = len(text.split())
-            self.progress.emit(0, 0, f"Субтитры: {len(text.splitlines())} строк, ~{n_words} слов, "
-                                     f"язык: {LANGS[self.lang][1]}")
-            items = extract(text, s, self.lang, progress=self.progress.emit, cancelled=lambda: self._cancel)
+            self.progress.emit(0, 0, f"{plural(len(text.splitlines()), 'строка', 'строки', 'строк')} субтитров, "
+                                     f"язык: {LANGS[lang][1]}")
+            items = extract(text, s, lang, progress=self.progress.emit, cancelled=lambda: self._cancel)
             if self._cancel:
                 self.failed.emit("Отменено.")
                 return
             self.store.put_cache(h, params, Path(self.path).name, items)
-            self.done.emit(items, False)
+            self.done.emit(items, False, lang, h, params)
         except (SubtitleError, LLMError) as e:
             self.failed.emit(str(e))
         except Exception as e:  # noqa: BLE001 — show anything unexpected instead of crashing the UI
             self.failed.emit(f"{type(e).__name__}: {e}")
 
 
-# ---------------------------------------------------------------- settings dialog
-class SettingsDialog(QDialog):
-    def __init__(self, settings: Settings, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Настройки Gorilla")
-        self.setMinimumWidth(520)
-        self.s = settings
-        self.keys = dict(settings.api_keys)
-        self.models = dict(settings.models)
-        self.urls = dict(settings.base_urls)
-        self.cur = settings.provider
+# ================================================================ header
+class Header(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("Header")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(20, 10, 20, 10)
+        lay.setSpacing(14)
+        self.home = Clickable("HomeLink")
+        hl = QHBoxLayout(self.home)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(10)
+        logo = QLabel("G")
+        logo.setObjectName("Logo")
+        logo.setFixedSize(32, 32)
+        logo.setAlignment(Qt.AlignCenter)
+        logo.setFont(T.head_font(18, 700))
+        logo.setStyleSheet(f"background: {T.ACCENT}; color: white; border-radius: 8px;")
+        hl.addWidget(logo)
+        hl.addWidget(label("Gorilla", 18, 700, head=True))
+        self.home.setToolTip("На главную")
+        lay.addWidget(self.home)
 
-        self.provider = QComboBox()
-        self.provider.addItems(list(PROVIDERS))
-        self.base_url = QLineEdit()
-        self.model = QComboBox()
-        self.model.setEditable(True)
-        self.key = QLineEdit()
-        self.key.setEchoMode(QLineEdit.Password)
-        show = QCheckBox("показать")
-        show.toggled.connect(lambda on: self.key.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
-        key_row = QHBoxLayout()
-        key_row.addWidget(self.key)
-        key_row.addWidget(show)
+        self.file = QLabel()
+        self.file.setObjectName("FilePill")
+        self.file.setFont(T.font(13))
+        self.file.hide()
+        lay.addWidget(self.file)
+        self.mode = Segmented(["Список", "Карточки"])
+        self.mode.hide()
+        lay.addWidget(self.mode)
+        lay.addStretch()
+        self.status = label("", 12, 400, T.MUTED)
+        lay.addWidget(self.status)
+        self.cancel = button("Отмена", icon=None)
+        self.cancel.hide()
+        lay.addWidget(self.cancel)
+        self.export = button("Экспорт", icon="download")
+        self.export.hide()
+        lay.addWidget(self.export)
+        self.open = button("Открыть фильм", "primary", icon="add")
+        lay.addWidget(self.open)
+        self.settings = button("", "icon", icon="settings")
+        self.settings.setToolTip("Настройки ИИ")
+        lay.addWidget(self.settings)
 
-        self.native = QComboBox()
-        self.native.setEditable(True)
-        self.native.addItems(["Russian", "Ukrainian", "Kazakh", "German", "Spanish", "Polish", "Turkish"])
-        self.native.setCurrentText(settings.native_language)
-        self.level = QComboBox()
-        self.level.addItems(CEFR_LEVELS)
-        self.level.setCurrentText(settings.min_level)
-        self.chunk = QSpinBox()
-        self.chunk.setRange(1500, 60000)
-        self.chunk.setSingleStep(1000)
-        self.chunk.setValue(settings.chunk_chars)
-        self.par = QSpinBox()
-        self.par.setRange(1, 16)
-        self.par.setValue(settings.parallel)
 
-        test = QPushButton("Проверить подключение")
-        test.clicked.connect(self.test)
+# ================================================================ start page
+class FilmCard(Clickable):
+    remove = Signal()
 
-        form = QFormLayout()
-        form.addRow("Провайдер ИИ", self.provider)
-        form.addRow("Модель", self.model)
-        form.addRow("API-ключ", key_row)
-        form.addRow("Base URL", self.base_url)
-        form.addRow("", test)
-        form.addRow(QLabel(""))
-        self.source = QComboBox()
-        for code, name in UI_NAMES.items():
-            self.source.addItem(name, code)
-        self.source.setCurrentIndex(max(0, self.source.findData(settings.source_language)))
-        form.addRow("Язык фильма", self.source)
-        form.addRow("Родной язык (для перевода)", self.native)
-        form.addRow("Одиночные слова от уровня", self.level)
-        form.addRow("Размер фрагмента, символов", self.chunk)
-        form.addRow("Параллельных запросов", self.par)
-        hint = QLabel("Фразовые глаголы, идиомы и сленг берутся всегда, независимо от уровня.\n"
-                      "Ключи хранятся локально: %APPDATA%\\Gorilla\\settings.json")
-        hint.setStyleSheet("color: gray")
-        form.addRow(hint)
-
-        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        btns.accepted.connect(self.accept)
-        btns.rejected.connect(self.reject)
+    def __init__(self, film: dict, st: dict):
+        super().__init__("FilmCard")
+        self.setMinimumWidth(220)
         lay = QVBoxLayout(self)
-        lay.addLayout(form)
-        lay.addWidget(btns)
-
-        self.provider.setCurrentText(self.cur)
-        self._load_provider(self.cur)
-        self.provider.currentTextChanged.connect(self._switch)
-
-    def _load_provider(self, name: str):
-        p = PROVIDERS[name]
-        self.model.clear()
-        for m in p["models"]:
-            self.model.addItem(model_label(m))
-        cur = self.models.get(name) or (p["models"][0][0] if p["models"] else "")
-        labels = [model_label(m) for m in p["models"] if m[0] == cur]
-        self.model.setCurrentText(labels[0] if labels else cur)
-        self.key.setText(self.keys.get(name, ""))
-        self.base_url.setText(self.urls.get(name) or p["base_url"])
-        self.base_url.setEnabled(p["kind"] != "anthropic")
-
-    def _stash(self, name: str):
-        self.keys[name] = self.key.text().strip()
-        self.models[name] = (self.model.currentText().strip().split() or [""])[0]  # id = first word
-        url = self.base_url.text().strip()
-        if url and url != PROVIDERS[name]["base_url"]:
-            self.urls[name] = url
+        lay.setContentsMargins(18, 16, 18, 16)
+        lay.setSpacing(12)
+        lay.addWidget(ElidedLabel(film["title"], 15, 600))
+        bar = StackBar(6)
+        if st["total"]:
+            bar.set_segments([((st["known"] + st["ignore"]) / st["total"], T.ACCENT),
+                              (st["learn"] / st["total"], T.LEARN)])
+        lay.addWidget(bar)
+        if not st["analyzed"]:
+            left, right, rc = "ещё не разобран", "открыть →", T.ACCENT_DARK
         else:
-            self.urls.pop(name, None)
+            left = plural(st["total"], "выражение", "выражения", "выражений")
+            right = "всё разобрано" if st["new"] == 0 else plural(st["new"], "новое", "новых", "новых")
+            rc = "#1E6146" if st["new"] == 0 else T.TEXT
+        lay.addLayout(hbox(label(left, 13, 400, T.MUTED), "stretch", label(right, 13, 600, rc)))
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
 
-    def _switch(self, name: str):
-        self._stash(self.cur)
-        self.cur = name
-        self._load_provider(name)
-
-    def result_settings(self) -> Settings:
-        self._stash(self.cur)
-        s = self.s
-        s.provider = self.cur
-        s.api_keys, s.models, s.base_urls = self.keys, self.models, self.urls
-        s.native_language = self.native.currentText().strip() or "Russian"
-        s.source_language = self.source.currentData() or "auto"
-        s.min_level = self.level.currentText()
-        s.chunk_chars = self.chunk.value()
-        s.parallel = self.par.value()
-        return s
-
-    def test(self):
-        tmp = Settings(**{k: getattr(self.s, k) for k in Settings.__dataclass_fields__})
-        self._stash(self.cur)
-        tmp.provider, tmp.api_keys, tmp.models, tmp.base_urls = self.cur, dict(self.keys), dict(self.models), dict(self.urls)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            ans = ping(tmp)
-            QMessageBox.information(self, "Ок", f"{tmp.provider} / {tmp.model} отвечает:\n{ans}")
-        except Exception as e:  # noqa: BLE001
-            QMessageBox.warning(self, "Ошибка", str(e))
-        finally:
-            QApplication.restoreOverrideCursor()
+    def _menu(self, pos):
+        m = QMenu(self)
+        m.addAction("Убрать из библиотеки", self.remove.emit)
+        m.exec(self.mapToGlobal(pos))
 
 
-# ---------------------------------------------------------------- cards
-class CardsView(QWidget):
-    """One card at a time: term + example; reveal translation; mark known / learn / ignore."""
+class StartPage(QScrollArea):
+    open_file = Signal()
+    open_folder = Signal()
+    open_film = Signal(dict)
+    remove_film = Signal(dict)
 
-    marked = Signal(dict, str)
+    def __init__(self):
+        super().__init__()
+        self.setWidgetResizable(True)
+        outer = QWidget()
+        ol = QHBoxLayout(outer)
+        ol.setContentsMargins(32, 40, 32, 40)
+        ol.addStretch(1)
+        body = QWidget()
+        body.setMaximumWidth(1080)
+        body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        ol.addWidget(body, 100)
+        ol.addStretch(1)
+        self.setWidget(outer)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(36)
+
+        self.drop = QFrame()
+        self.drop.setObjectName("Drop")
+        dl = QVBoxLayout(self.drop)
+        dl.setContentsMargins(32, 48, 32, 48)
+        dl.setSpacing(16)
+        dl.setAlignment(Qt.AlignHCenter)
+        tile = QLabel(T.ICON["upload"])
+        tile.setFont(T.icon_font(28))
+        tile.setFixedSize(64, 64)
+        tile.setAlignment(Qt.AlignCenter)
+        tile.setStyleSheet(f"background: {T.ACCENT_TINT}; color: {T.ACCENT}; border-radius: 16px;")
+        dl.addWidget(tile, 0, Qt.AlignHCenter)
+        h1 = label("Перетащи фильм или субтитры", 30, 700, head=True)
+        h1.setAlignment(Qt.AlignCenter)
+        dl.addWidget(h1)
+        sub = label(".mkv и .mp4 со встроенными субтитрами, или .srt, .vtt, .ass — на английском, французском, "
+                    "немецком, испанском, итальянском или португальском. Покажу все слова и выражения, "
+                    "которые стоит знать до просмотра.", 15, 400, T.MUTED, wrap=True)
+        sub.setAlignment(Qt.AlignCenter)
+        sub.setFixedWidth(600)
+        sub.setMinimumHeight(66)
+        dl.addWidget(sub, 0, Qt.AlignHCenter)
+        b1 = button("Выбрать файл", "primary", height=44)
+        b2 = button("Открыть папку с сезоном", icon="folder", height=44)
+        b1.clicked.connect(self.open_file.emit)
+        b2.clicked.connect(self.open_folder.emit)
+        dl.addLayout(hbox("stretch", b1, b2, "stretch", spacing=10))
+        lay.addWidget(self.drop)
+
+        rec = QVBoxLayout()
+        rec.setSpacing(14)
+        rec.addLayout(hbox(label("Недавние", 20, 700, head=True), "stretch",
+                           label("Повторное открытие бесплатно — результат в кэше", 13, 400, T.MUTED)))
+        self.grid = QGridLayout()
+        self.grid.setSpacing(14)
+        rec.addLayout(self.grid)
+        self.recent_box = QWidget()
+        self.recent_box.setLayout(rec)
+        lay.addWidget(self.recent_box)
+
+        self.stats = QHBoxLayout()
+        self.stats.setSpacing(14)
+        lay.addLayout(self.stats)
+        lay.addStretch()
+
+    def set_drag_hover(self, on: bool):
+        self.drop.setProperty("hover", "1" if on else "0")
+        repolish(self.drop)
+
+    def refresh(self, films: list[dict], statuses: dict[str, str]):
+        clear_layout(self.grid)
+        self.recent_box.setVisible(bool(films))
+        cols = 4
+        for i, f in enumerate(films[:12]):
+            card = FilmCard(f, film_stats(f["items"], statuses))
+            card.clicked.connect(lambda f=f: self.open_film.emit(f))
+            card.remove.connect(lambda f=f: self.remove_film.emit(f))
+            self.grid.addWidget(card, i // cols, i % cols)
+        for c in range(cols):
+            self.grid.setColumnStretch(c, 1)
+        clear_layout(self.stats)
+        vals = list(statuses.values())
+        analyzed = sum(1 for f in films if f["items"] is not None)
+        for num, cap, col in ((vals.count(STATUS_KNOWN), "слов и выражений знаю", T.TEXT),
+                              (vals.count(STATUS_LEARN), "в списке «учу»", "#8A5A0C"),
+                              (analyzed, "фильмов и серий разобрано", T.TEXT)):
+            box = QFrame()
+            box.setObjectName("StatCard")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(18, 16, 18, 16)
+            bl.setSpacing(2)
+            bl.addWidget(label(f"{num:,}".replace(",", " "), 28, 700, col, head=True))
+            bl.addWidget(label(cap, 13, 400, T.MUTED))
+            self.stats.addWidget(box, 1)
+
+
+# ================================================================ library sidebar
+class LibItem(Clickable):
+    def __init__(self, film: dict, st: dict, active: bool):
+        super().__init__("LibItem")
+        self.setProperty("active", "1" if active else "0")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 10, 8, 10)
+        lay.setSpacing(6)
+        lay.addWidget(ElidedLabel(film["title"], 13, 500))
+        bar = StackBar(4)
+        if st["total"]:
+            bar.set_segments([((st["known"] + st["ignore"]) / st["total"], T.ACCENT),
+                              (st["learn"] / st["total"], T.LEARN)])
+        stat = "не разобран" if not st["analyzed"] else "готово" if st["new"] == 0 else f"{st['new']} нов."
+        lay.addLayout(hbox(bar, label(stat, 11, 400, T.MUTED), spacing=8))
+
+
+class Sidebar(QFrame):
+    open_film = Signal(dict)
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("Sidebar")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedWidth(230)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 16, 12, 12)
+        lay.setSpacing(4)
+        lay.addWidget(section("  Библиотека"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        inner = QWidget()
+        self.items = QVBoxLayout(inner)
+        self.items.setContentsMargins(0, 4, 0, 0)
+        self.items.setSpacing(2)
+        scroll.setWidget(inner)
+        lay.addWidget(scroll, 1)
+        tot = QFrame()
+        tot.setStyleSheet(f"QFrame {{ border-top: 1px solid {T.BORDER}; }} QLabel {{ border: none; }}")
+        tl = QVBoxLayout(tot)
+        tl.setContentsMargins(8, 12, 8, 4)
+        tl.setSpacing(6)
+        self.tot_known, self.tot_learn, self.tot_ignore = (label("", 12, 700), label("", 12, 700, "#8A5A0C"),
+                                                           label("", 12, 700))
+        for cap, val in (("Знаю", self.tot_known), ("Учу", self.tot_learn), ("Игнор", self.tot_ignore)):
+            tl.addLayout(hbox(label(cap, 12, 400, T.MUTED), "stretch", val))
+        lay.addWidget(tot)
+
+    def refresh(self, films, statuses, active_path):
+        clear_layout(self.items)
+        for f in films:
+            it = LibItem(f, film_stats(f["items"], statuses), f["path"] == active_path)
+            it.clicked.connect(lambda f=f: self.open_film.emit(f))
+            self.items.addWidget(it)
+        self.items.addStretch()
+        vals = list(statuses.values())
+        self.tot_known.setText(str(vals.count(STATUS_KNOWN)))
+        self.tot_learn.setText(str(vals.count(STATUS_LEARN)))
+        self.tot_ignore.setText(str(vals.count(STATUS_IGNORE)))
+
+
+# ================================================================ word list
+ItemRole = Qt.UserRole + 1
+StatusRole = Qt.UserRole + 2
+
+SORT_MODES = [
+    ("Сложные сверху", "diff_desc"),
+    ("Простые сверху", "diff_asc"),
+    ("Редкие слова сверху", "rare"),
+    ("Как в фильме", "order"),
+    ("Чаще в фильме", "count"),
+    ("Перемешать", "shuffle"),
+    ("По алфавиту", "alpha"),
+]
+STATUS_FILTERS = ["new", "learn", "known", "all"]
+
+
+class WordsModel(QAbstractListModel):
+    def __init__(self):
+        super().__init__()
+        self.items: list[dict] = []
+        self.status: dict[str, str] = {}
+        self.view: list[dict] = []
+        self.flt = {"status": "new", "kind": "", "level": "", "search": ""}
+        self.mode = "diff_desc"
+
+    def st(self, it) -> str:
+        return self.status.get(it["key"], STATUS_NEW)
+
+    def set_items(self, items, status):
+        self.items = items
+        self.status = status
+        for it in items:
+            it.setdefault("rand", random.random())
+        self.rebuild()
+
+    def _accept(self, it) -> bool:
+        st, f = self.st(it), self.flt
+        if f["status"] == "new" and st != STATUS_NEW:
+            return False
+        if f["status"] == "learn" and st != STATUS_LEARN:
+            return False
+        if f["status"] == "known" and st not in (STATUS_KNOWN, STATUS_IGNORE):
+            return False
+        if f["kind"] and it["kind"] != f["kind"]:
+            return False
+        if f["level"] and it["cefr"] and CEFR_LEVELS.index(it["cefr"]) < CEFR_LEVELS.index(f["level"]):
+            return False
+        s = f["search"]
+        if s and s not in it["term"].lower() and s not in it["translation"].lower() and s not in it["example"].lower():
+            return False
+        return True
+
+    def rebuild(self):
+        key = {
+            "diff_desc": lambda x: -x["difficulty"],
+            "diff_asc": lambda x: x["difficulty"],
+            "rare": lambda x: 99 if x["zipf"] is None else x["zipf"],
+            "order": lambda x: x["order"],
+            "count": lambda x: -x["count"],
+            "shuffle": lambda x: x["rand"],
+            "alpha": lambda x: x["term"].lower(),
+        }[self.mode]
+        self.beginResetModel()
+        self.view = sorted((it for it in self.items if self._accept(it)), key=key)
+        self.endResetModel()
+
+    def counts(self) -> dict[str, int]:
+        sts = [self.st(it) for it in self.items]
+        return {"new": sts.count(STATUS_NEW), "learn": sts.count(STATUS_LEARN),
+                "known": sts.count(STATUS_KNOWN) + sts.count(STATUS_IGNORE), "all": len(sts)}
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.view)
+
+    def data(self, idx, role=Qt.DisplayRole):
+        it = self.view[idx.row()]
+        if role == ItemRole:
+            return it
+        if role == StatusRole:
+            return self.st(it)
+        if role == Qt.DisplayRole:
+            return it["term"]
+        if role == Qt.ToolTipRole:
+            return f"<b>{html.escape(it['term'])}</b> — {html.escape(it['translation'])}<br>{html.escape(it['meaning'])}"
+        return None
+
+
+def draw_status_icon(p: QPainter, r: QRect, st: str):
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    cx, cy = r.center().x() + 0.5, r.center().y() + 0.5
+    if st == STATUS_LEARN:
+        import math
+        pts = []
+        for k in range(10):
+            rad = 8 if k % 2 == 0 else 3.6
+            a = -math.pi / 2 + k * math.pi / 5
+            pts.append(QPoint(round(cx + rad * math.cos(a)), round(cy + rad * math.sin(a))))
+        p.setBrush(QColor(T.LEARN))
+        p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF(pts))
+    elif st == STATUS_KNOWN:
+        p.setBrush(QColor(T.ACCENT))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
+        p.setPen(QPen(QColor("white"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.drawPolyline([QPoint(round(cx - 4), round(cy)), QPoint(round(cx - 1), round(cy + 3)),
+                        QPoint(round(cx + 4), round(cy - 3))])
+    elif st == STATUS_IGNORE:
+        p.setPen(QPen(QColor(T.IGNORE), 2, Qt.SolidLine, Qt.RoundCap))
+        p.drawLine(QPoint(round(cx - 5), round(cy)), QPoint(round(cx + 5), round(cy)))
+    else:
+        p.setPen(QPen(QColor(T.FAINT), 2))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QRectF(cx - 5, cy - 5, 10, 10))
+    p.restore()
+
+
+class WordDelegate(QStyledItemDelegate):
+    H = 58
+    COLS = (110, 44, 72, 40)  # kind, cefr, freq, count
+
+    def sizeHint(self, opt, idx):
+        return QSize(200, self.H)
+
+    def paint(self, p: QPainter, opt, idx):
+        it, st = idx.data(ItemRole), idx.data(StatusRole)
+        r = opt.rect
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        sel = bool(opt.state & QStyle.State_Selected)
+        hover = bool(opt.state & QStyle.State_MouseOver)
+        p.fillRect(r, QColor(T.ACCENT_TINT if sel else T.HOVER if hover else T.SURFACE))
+        if sel:
+            p.fillRect(QRect(r.left(), r.top(), 3, r.height()), QColor(T.ACCENT))
+        p.setPen(QColor(T.ROW_LINE))
+        p.drawLine(r.left(), r.bottom(), r.right(), r.bottom())
+
+        x = r.left() + 16
+        draw_status_icon(p, QRect(x, r.center().y() - 9, 18, 18), st)
+        x += 30
+        gap = 12
+        right = r.right() - 16
+        kind_w, cefr_w, freq_w, cnt_w = self.COLS
+        cnt_x = right - cnt_w
+        freq_x = cnt_x - gap - freq_w
+        cefr_x = freq_x - gap - cefr_w
+        kind_x = cefr_x - gap - kind_w
+        term_w = kind_x - gap - x
+
+        dim = st in (STATUS_KNOWN, STATUS_IGNORE)
+        f1 = T.head_font(15, 600)
+        p.setFont(f1)
+        p.setPen(QColor(T.FAINT if dim else T.TEXT))
+        fm = QFontMetrics(f1)
+        p.drawText(QRect(x, r.top() + 9, term_w, 20), Qt.AlignLeft | Qt.AlignVCenter,
+                   fm.elidedText(it["term"], Qt.ElideRight, term_w))
+        f2 = T.font(13)
+        p.setFont(f2)
+        p.setPen(QColor(T.MUTED))
+        p.drawText(QRect(x, r.top() + 30, term_w, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(f2).elidedText(it["translation"], Qt.ElideRight, term_w))
+
+        # kind chip
+        bg, fg = kind_chip_colors(it["kind"])
+        kt = KIND_RU.get(it["kind"], it["kind"])
+        fk = T.font(12, 500)
+        tw = QFontMetrics(fk).horizontalAdvance(kt) + 16
+        chip_r = QRectF(kind_x, r.center().y() - 11, min(tw, kind_w), 22)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(bg))
+        p.drawRoundedRect(chip_r, 6, 6)
+        p.setFont(fk)
+        p.setPen(QColor(fg))
+        p.drawText(chip_r, Qt.AlignCenter, kt)
+        # cefr
+        p.setFont(T.font(12, 700))
+        p.setPen(QColor(T.TEXT))
+        p.drawText(QRect(cefr_x, r.top(), cefr_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, it["cefr"] or "—")
+        # frequency bars
+        n = freq_bars(it["zipf"])
+        if it["zipf"] is None:
+            p.setPen(QColor(T.FAINT))
+            p.setFont(T.font(12))
+            p.drawText(QRect(freq_x, r.top(), freq_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, "—")
+        else:
+            base = r.center().y() + 7
+            for k in range(5):
+                h = 6 + k * 2
+                p.fillRect(QRect(freq_x + k * 8, base - h, 5, h), QColor(T.ACCENT if k < n else "#DDE2DB"))
+        # count
+        p.setFont(T.font(13))
+        p.setPen(QColor(T.TEXT2))
+        p.drawText(QRect(cnt_x, r.top(), cnt_w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, str(it["count"]))
+        p.restore()
+
+
+class ListHeader(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(34)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        r = self.rect()
+        p.setFont(T.font(11, 600))
+        p.setPen(QColor(T.MUTED))
+        kind_w, cefr_w, freq_w, cnt_w = WordDelegate.COLS
+        gap, right = 12, r.right() - 16 - 10  # scrollbar room
+        cnt_x = right - cnt_w
+        freq_x = cnt_x - gap - freq_w
+        cefr_x = freq_x - gap - cefr_w
+        kind_x = cefr_x - gap - kind_w
+        for x, t in ((r.left() + 46, "СЛОВО / ВЫРАЖЕНИЕ"), (kind_x, "ТИП"), (cefr_x, "CEFR"), (freq_x, "ЧАСТОТА"),
+                     (cnt_x, "×")):
+            p.drawText(QRect(x, 0, 200, r.height()), Qt.AlignLeft | Qt.AlignVCenter, t)
+
+
+# ================================================================ detail panel
+class DetailPanel(QFrame):
+    mark = Signal(str)
+
+    def __init__(self, native_getter):
+        super().__init__()
+        self.native_getter = native_getter
+        self.setObjectName("Detail")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedWidth(370)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+        body = QWidget()
+        scroll.setWidget(body)
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(22, 22, 22, 22)
+        lay.setSpacing(16)
+
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(6)
+        lay.addLayout(self.chips)
+        self.term = label("", 30, 700, wrap=True, head=True)
+        self.term.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.term)
+        self.tr = label("", 20, 600, T.ACCENT, wrap=True)
+        self.tr.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        lay.addWidget(self.tr)
+        self.meaning = label("", 14, 400, T.TEXT2, wrap=True)
+        lay.addWidget(self.meaning)
+        self.quote = QFrame()
+        self.quote.setObjectName("Quote")
+        ql = QVBoxLayout(self.quote)
+        ql.setContentsMargins(16, 14, 16, 14)
+        self.example = label("", 15, 400, wrap=True)
+        self.example.setTextFormat(Qt.RichText)
+        self.example.setStyleSheet("font-style: italic; background: transparent;")
+        ql.addWidget(self.example)
+        lay.addWidget(self.quote)
+        self.note = label("", 13, 400, T.MUTED, wrap=True)
+        lay.addWidget(self.note)
+
+        grid = QGridLayout()
+        grid.setSpacing(8)
+        self.b_known = button("Знаю · 1", "primary", height=44)
+        self.b_learn = button("Учу · 2", "learn", height=44)
+        self.b_ign = button("Игнор · 3", height=44)
+        for i, (b, st) in enumerate(((self.b_known, STATUS_KNOWN), (self.b_learn, STATUS_LEARN),
+                                     (self.b_ign, STATUS_IGNORE))):
+            b.clicked.connect(lambda _=False, st=st: self.mark.emit(st))
+            grid.addWidget(b, 0, i)
+        lay.addLayout(grid)
+        self.state = label("", 12, 400, T.MUTED)
+        lay.addWidget(self.state)
+
+        lay.addWidget(hline())
+        lay.addWidget(section("Словари"))
+        self.links = QVBoxLayout()
+        self.links.setSpacing(0)
+        lay.addLayout(self.links)
+        lay.addStretch()
+        self.empty = label("Выбери слово в списке", 14, 400, T.MUTED)
+        lay.insertWidget(0, self.empty)
+        self.show_item(None, STATUS_NEW)
+
+    def show_item(self, it: dict | None, st: str):
+        widgets = [self.term, self.tr, self.meaning, self.quote, self.note, self.b_known, self.b_learn, self.b_ign,
+                   self.state]
+        for w in widgets:
+            w.setVisible(it is not None)
+        self.empty.setVisible(it is None)
+        clear_layout(self.chips)
+        clear_layout(self.links)
+        if it is None:
+            return
+        bg, fg = kind_chip_colors(it["kind"])
+        self.chips.addWidget(chip(KIND_RU.get(it["kind"], it["kind"]), bg, fg))
+        if it["cefr"]:
+            self.chips.addWidget(chip(it["cefr"], T.CHIP_BG, T.TEXT, weight=700))
+        self.chips.addWidget(chip(f"× {it['count']} в фильме", T.CHIP_BG, T.TEXT2, weight=400))
+        if it.get("zipf") is not None:
+            self.chips.addWidget(chip(freq_label(it["zipf"]), T.CHIP_BG, T.TEXT2, weight=400))
+        self.chips.addStretch()
+        self.term.setText(it["term"])
+        self.tr.setText(it["translation"])
+        self.meaning.setText(it["meaning"])
+        self.example.setText("«" + highlight(it["example"], it["term"]) + "»")
+        self.quote.setVisible(bool(it["example"]))
+        self.note.setText("ⓘ  " + it["note"] if it.get("note") else "")
+        self.note.setVisible(bool(it.get("note")))
+        self.state.setText({STATUS_KNOWN: "Сейчас: знаю · 0 — сбросить", STATUS_LEARN: "Сейчас: учу · 0 — сбросить",
+                            STATUS_IGNORE: "Сейчас: игнор · 0 — сбросить"}.get(st, ""))
+        self.state.setVisible(st != STATUS_NEW)
+        for i, (name, url) in enumerate(links(it["term"], it.get("lang", "en"), self.native_getter())):
+            b = button("", "ghost")
+            b.setMinimumHeight(36)
+            bl = QHBoxLayout(b)
+            bl.setContentsMargins(4, 0, 4, 0)
+            n = label(name, 14)
+            h = label("Enter" if i == 0 else "↗", 12, 400, T.MUTED)
+            for w in (n, h):
+                w.setAttribute(Qt.WA_TransparentForMouseEvents)
+            bl.addWidget(n)
+            bl.addStretch()
+            bl.addWidget(h)
+            b.clicked.connect(lambda _=False, u=url: open_url(u))
+            self.links.addWidget(b)
+
+
+class ListPage(QWidget):
+    selection_changed = Signal()
+
+    def __init__(self, model: WordsModel, native_getter):
+        super().__init__()
+        self.model = model
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        center = QWidget()
+        cl = QVBoxLayout(center)
+        cl.setContentsMargins(20, 16, 20, 12)
+        cl.setSpacing(12)
+        lay.addWidget(center, 1)
+        self.detail = DetailPanel(native_getter)
+        lay.addWidget(self.detail)
+
+        sb = QFrame()
+        sb.setObjectName("SearchBox")
+        sl = QHBoxLayout(sb)
+        sl.setContentsMargins(10, 0, 4, 0)
+        sl.setSpacing(4)
+        ic = QLabel(T.ICON["search"])
+        ic.setFont(T.icon_font(14))
+        ic.setStyleSheet(f"color: {T.MUTED}; background: transparent;")
+        sl.addWidget(ic)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Поиск по слову, переводу, строке")
+        self.search.setClearButtonEnabled(True)
+        sl.addWidget(self.search)
+        self.status = Segmented(["Новые", "Учу", "Знаю", "Все"])
+        self.kind = QComboBox()
+        self.kind.addItem("Все типы", "")
+        for k in KINDS:
+            self.kind.addItem(KIND_RU[k], k)
+        self.sort = QComboBox()
+        for t, k in SORT_MODES:
+            self.sort.addItem(t, k)
+        self.kind.setFixedWidth(150)
+        self.sort.setFixedWidth(190)
+        sb.setMinimumWidth(200)
+        top = hbox(sb, self.kind, self.sort, spacing=10)
+        top.setStretch(0, 1)
+        cl.addLayout(top)
+
+        lv = QHBoxLayout()
+        lv.setSpacing(6)
+        lv.addWidget(self.status)
+        lv.addStretch()
+        lv.addWidget(label("Уровень", 12, 400, T.MUTED))
+        self.level_btns: list[QPushButton] = []
+        for lvl in CEFR_LEVELS:
+            b = QPushButton(lvl)
+            b.setProperty("pill", "1")
+            b.setCheckable(True)
+            b.setChecked(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFont(T.font(12, 600))
+            b.setToolTip(f"Показывать слова от {lvl} и выше (клик ещё раз — все уровни)")
+            b.clicked.connect(lambda _=False, lvl=lvl: self.set_level(lvl))
+            lv.addWidget(b)
+            self.level_btns.append(b)
+        cl.addLayout(lv)
+        self.summary = label("", 12, 400, T.MUTED)
+
+        panel = QFrame()
+        panel.setObjectName("Panel")
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(1, 1, 1, 1)
+        pl.setSpacing(0)
+        head = ListHeader()
+        head.setStyleSheet(f"background: {T.SIDEBAR}; border-bottom: 1px solid {T.BORDER};")
+        pl.addWidget(head)
+        pl.addWidget(hline())
+        self.view = QListView()
+        self.view.setObjectName("Words")
+        self.view.setStyleSheet("QListView#Words { border: none; border-radius: 0; }")
+        self.view.setModel(model)
+        self.view.setItemDelegate(WordDelegate())
+        self.view.setUniformItemSizes(True)
+        self.view.setMouseTracking(True)
+        self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.view.setContextMenuPolicy(Qt.CustomContextMenu)
+        pl.addWidget(self.view)
+        cl.addWidget(panel, 1)
+        self.empty = label("", 14, 400, T.MUTED)
+        self.empty.setAlignment(Qt.AlignCenter)
+        keys = label("1 знаю · 2 учу · 3 игнор · 0 сброс · Enter — словарь", 12, 400, T.MUTED)
+        keys.setToolTip("↑↓ — навигация, Shift/Ctrl — выделить несколько, правый клик — меню и словари")
+        cl.addLayout(hbox(self.summary, "stretch", keys))
+        self.min_level = ""
+        self.view.selectionModel().currentChanged.connect(lambda *_: self.selection_changed.emit())
+        model.modelReset.connect(self._after_reset)
+
+    def _after_reset(self):
+        self.view.selectionModel().currentChanged.connect(lambda *_: self.selection_changed.emit())
+
+    def set_level(self, lvl: str):
+        # pills = "from level X": clicking the lowest active pill again shows all levels
+        self.min_level = "" if lvl == self.min_level else lvl
+        start = CEFR_LEVELS.index(self.min_level) if self.min_level else 0
+        for i, b in enumerate(self.level_btns):
+            b.setChecked(i >= start)
+        self.model.flt["level"] = self.min_level
+        self.model.rebuild()
+        self.selection_changed.emit()
+
+    def current_items(self) -> list[dict]:
+        rows = sorted({i.row() for i in self.view.selectionModel().selectedIndexes()})
+        if not rows and self.view.currentIndex().isValid():
+            rows = [self.view.currentIndex().row()]
+        return [self.model.view[r] for r in rows if r < len(self.model.view)]
+
+
+# ================================================================ cards
+class CardsPage(QWidget):
+    mark = Signal(dict, str)
 
     def __init__(self, native_getter):
         super().__init__()
         self.native_getter = native_getter
         self.deck: list[dict] = []
         self.i = 0
-        self.revealed = False
+        self.session = {STATUS_KNOWN: 0, STATUS_LEARN: 0, STATUS_IGNORE: 0}
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(40, 32, 40, 32)
+        outer.setSpacing(32)
+        outer.addStretch(1)
+        col = QVBoxLayout()
+        col.setSpacing(20)
+        colw = QWidget()
+        colw.setLayout(col)
+        colw.setMaximumWidth(700)
+        colw.setMinimumWidth(480)
+        outer.addWidget(colw, 6)
 
-        self.counter = QLabel()
-        self.counter.setAlignment(Qt.AlignCenter)
-        self.counter.setStyleSheet("color: gray")
-        self.term = QLabel()
+        self.prog_left = label("", 13, 400, T.MUTED)
+        self.prog_right = label("", 13, 400, T.MUTED)
+        self.prog_right.setTextFormat(Qt.RichText)
+        col.addLayout(hbox(self.prog_left, "stretch", self.prog_right))
+        self.bar = StackBar(6)
+        col.addWidget(self.bar)
+
+        self.card = QFrame()
+        self.card.setObjectName("Card")
+        cl = QVBoxLayout(self.card)
+        cl.setContentsMargins(48, 40, 48, 40)
+        cl.setSpacing(18)
+        self.chips = QHBoxLayout()
+        self.chips.setSpacing(6)
+        cl.addLayout(self.chips)
+        self.term = label("", 48, 700, wrap=True, head=True)
         self.term.setAlignment(Qt.AlignCenter)
-        self.term.setWordWrap(True)
-        self.term.setStyleSheet("font-size: 34px; font-weight: 600")
-        self.meta = QLabel()
-        self.meta.setAlignment(Qt.AlignCenter)
-        self.meta.setStyleSheet("color: gray; font-size: 14px")
-        self.example = QLabel()
-        self.example.setAlignment(Qt.AlignCenter)
-        self.example.setWordWrap(True)
+        cl.addWidget(self.term)
+        self.example = label("", 19, 400, T.TEXT2, wrap=True)
         self.example.setTextFormat(Qt.RichText)
-        self.example.setStyleSheet("font-size: 17px; font-style: italic; margin: 12px 40px")
-        self.answer = QLabel()
-        self.answer.setAlignment(Qt.AlignCenter)
-        self.answer.setWordWrap(True)
-        self.answer.setTextFormat(Qt.RichText)
-        self.answer.setStyleSheet("font-size: 18px; margin: 8px 40px")
+        self.example.setAlignment(Qt.AlignCenter)
+        self.example.setStyleSheet(f"font-style: italic; color: {T.TEXT2}; background: transparent;")
+        cl.addWidget(self.example)
+        cl.addWidget(hline())
+        self.answer_stack = QStackedWidget()
+        self.reveal_btn = button("Показать перевод · Пробел", "dashed")
+        self.reveal_btn.clicked.connect(self.reveal)
+        rb = QWidget()
+        rbl = QHBoxLayout(rb)
+        rbl.setContentsMargins(0, 0, 0, 0)
+        rbl.addStretch()
+        rbl.addWidget(self.reveal_btn)
+        rbl.addStretch()
+        self.answer_stack.addWidget(rb)
+        ans = QWidget()
+        al = QVBoxLayout(ans)
+        al.setContentsMargins(0, 0, 0, 0)
+        al.setSpacing(8)
+        self.tr = label("", 26, 700, T.ACCENT, wrap=True)
+        self.meaning = label("", 15, 400, T.TEXT2, wrap=True)
+        self.note = label("", 13, 400, T.MUTED, wrap=True)
+        for w in (self.tr, self.meaning, self.note):
+            w.setAlignment(Qt.AlignCenter)
+            al.addWidget(w)
+        self.answer_stack.addWidget(ans)
+        cl.addWidget(self.answer_stack)
+        col.addWidget(self.card)
 
-        b_show = QPushButton("Показать перевод  [Пробел]")
-        b_known = QPushButton("✓ Знаю  [→ / 1]")
-        b_learn = QPushButton("★ Не знаю, учить  [← / 2]")
-        b_ign = QPushButton("— Игнор  [3]")
-        b_back = QPushButton("↶ Назад  [Backspace]")
-        b_dict = QPushButton("Словари…")
-        for b in (b_show, b_known, b_learn, b_ign, b_back, b_dict):
-            b.setMinimumHeight(38)
-        b_show.clicked.connect(self.reveal)
-        b_known.clicked.connect(lambda: self.mark(STATUS_KNOWN))
-        b_learn.clicked.connect(lambda: self.mark(STATUS_LEARN))
-        b_ign.clicked.connect(lambda: self.mark(STATUS_IGNORE))
-        b_back.clicked.connect(self.back)
-        b_dict.clicked.connect(self.dict_menu)
-        self.b_dict = b_dict
+        g = QGridLayout()
+        g.setSpacing(12)
+        self.b_learn = button("Не знаю, учу", "learn", icon="left", icon_color=T.LEARN_TEXT, height=56)
+        self.b_ign = button("Игнор · 3", height=56)
+        self.b_known = button("Знаю", "primary", icon="right", height=56)
+        self.b_known.setLayoutDirection(Qt.RightToLeft)
+        for i, (b, st) in enumerate(((self.b_learn, STATUS_LEARN), (self.b_ign, STATUS_IGNORE),
+                                     (self.b_known, STATUS_KNOWN))):
+            b.setFont(T.font(16, 600))
+            b.clicked.connect(lambda _=False, st=st: self.do_mark(st))
+            g.addWidget(b, 0, i)
+        col.addLayout(g)
+        self.link_row = QHBoxLayout()
+        self.link_row.setSpacing(20)
+        col.addLayout(self.link_row)
+        col.addStretch()
 
-        row1 = QHBoxLayout()
-        row1.addStretch()
-        row1.addWidget(b_learn)
-        row1.addWidget(b_show)
-        row1.addWidget(b_known)
-        row1.addStretch()
-        row2 = QHBoxLayout()
-        row2.addStretch()
-        row2.addWidget(b_back)
-        row2.addWidget(b_ign)
-        row2.addWidget(b_dict)
-        row2.addStretch()
+        side = QVBoxLayout()
+        side.setSpacing(8)
+        sidew = QWidget()
+        sidew.setLayout(side)
+        sidew.setFixedWidth(260)
+        side.addWidget(section("Дальше"))
+        self.next_box = QVBoxLayout()
+        self.next_box.setSpacing(8)
+        side.addLayout(self.next_box)
+        hint = label("Всё, что отметишь «знаю», больше не появится ни в этом фильме, ни в следующих.",
+                     13, 400, T.ACCENT_DARK, wrap=True)
+        hint.setObjectName("Hint")
+        hint.setStyleSheet(f"background: {T.ACCENT_TINT}; color: {T.ACCENT_DARK}; border-radius: 10px; "
+                           "padding: 14px;")
+        side.addSpacing(12)
+        side.addWidget(hint)
+        side.addStretch()
+        outer.addWidget(sidew, 0, Qt.AlignTop)
+        outer.addStretch(1)
 
-        lay = QVBoxLayout(self)
-        lay.addWidget(self.counter)
-        lay.addStretch(2)
-        lay.addWidget(self.term)
-        lay.addWidget(self.meta)
-        lay.addWidget(self.example)
-        lay.addWidget(self.answer)
-        lay.addStretch(3)
-        lay.addLayout(row1)
-        lay.addLayout(row2)
-
-        for keys, fn in (
-            (("Space",), self.reveal),
-            (("Right", "1"), lambda: self.mark(STATUS_KNOWN)),
-            (("Left", "2"), lambda: self.mark(STATUS_LEARN)),
-            (("3",), lambda: self.mark(STATUS_IGNORE)),
-            (("Backspace",), self.back),
-        ):
+        for keys, fn in ((("Space",), self.reveal), (("Right", "1"), lambda: self.do_mark(STATUS_KNOWN)),
+                         (("Left", "2"), lambda: self.do_mark(STATUS_LEARN)),
+                         (("3",), lambda: self.do_mark(STATUS_IGNORE)), (("Backspace",), self.back)):
             for k in keys:
                 sc = QShortcut(QKeySequence(k), self)
                 sc.setContext(Qt.WidgetWithChildrenShortcut)
@@ -459,47 +1146,86 @@ class CardsView(QWidget):
     def set_deck(self, items: list[dict]):
         self.deck = items
         self.i = 0
+        self.session = {STATUS_KNOWN: 0, STATUS_LEARN: 0, STATUS_IGNORE: 0}
         self.show_card()
 
-    def current(self) -> dict | None:
+    def current(self):
         return self.deck[self.i] if 0 <= self.i < len(self.deck) else None
 
+    def remaining_minutes(self) -> int:
+        return max(1, round((len(self.deck) - self.i) * 5 / 60)) if self.deck else 0
+
     def show_card(self):
-        self.revealed = False
+        n = len(self.deck)
+        s = self.session
+        self.prog_left.setText(f"{min(self.i + (1 if self.current() else 0), n)} из {n}")
+        self.prog_right.setText(
+            f"<span style='color:#1E6146;font-weight:600'>{s[STATUS_KNOWN]} знаю</span> · "
+            f"<span style='color:#8A5A0C;font-weight:600'>{s[STATUS_LEARN]} учу</span> · {s[STATUS_IGNORE]} игнор")
+        if n:
+            self.bar.set_segments([(s[STATUS_KNOWN] / n, T.ACCENT), (s[STATUS_LEARN] / n, T.LEARN),
+                                   (s[STATUS_IGNORE] / n, T.IGNORE)])
+        else:
+            self.bar.set_segments([])
+        clear_layout(self.chips)
+        clear_layout(self.link_row)
+        clear_layout(self.next_box)
         it = self.current()
-        self.b_dict.setEnabled(it is not None)
+        for b in (self.b_learn, self.b_ign, self.b_known):
+            b.setEnabled(it is not None)
         if not it:
-            self.counter.setText(f"{len(self.deck)} / {len(self.deck)}")
-            self.term.setText("Карточки закончились 🦍" if self.deck else "Нет карточек")
-            self.meta.setText("Открой файл или поменяй фильтры во вкладке «Список»." if not self.deck else
-                              "Можно смотреть фильм. Или вернуться во «Список».")
-            self.example.clear()
-            self.answer.clear()
+            self.term.setText("Карточки закончились" if n else "Нет карточек")
+            self.example.setText("Можно смотреть фильм." if n else
+                                 "Открой фильм или поменяй фильтры во вкладке «Список».")
+            self.answer_stack.hide()
             return
-        self.counter.setText(f"{self.i + 1} / {len(self.deck)}")
+        self.answer_stack.show()
+        self.answer_stack.setCurrentIndex(0)
+        self.chips.addStretch()
+        bg, fg = kind_chip_colors(it["kind"])
+        self.chips.addWidget(chip(KIND_RU.get(it["kind"], it["kind"]), bg, fg))
+        if it["cefr"]:
+            self.chips.addWidget(chip(it["cefr"], T.CHIP_BG, T.TEXT, weight=700))
+        self.chips.addWidget(chip(f"× {it['count']} в фильме", T.CHIP_BG, T.TEXT2, weight=400))
+        self.chips.addStretch()
         self.term.setText(it["term"])
-        self.meta.setText(" · ".join(x for x in (KIND_RU.get(it["kind"], it["kind"]), it["cefr"],
-                                                  freq_label(it["zipf"]) if it["zipf"] is not None else "",
-                                                  f"× {it['count']} в фильме") if x))
-        ex = it["example"].replace("<", "&lt;")
-        first = it["term"].split()[0]
-        ex = re.sub(rf"\b({re.escape(first[:max(3, len(first) - 2)])}\w*)", r"<b>\1</b>", ex, count=1, flags=re.I)
-        self.example.setText(f"«{ex}»" if ex else "")
-        self.answer.setText("<span style='color:gray'>…</span>")
+        self.example.setText("«" + highlight(it["example"], it["term"]) + "»" if it["example"] else "")
+        self.tr.setText(it["translation"])
+        self.meaning.setText(it["meaning"])
+        self.note.setText(it.get("note", ""))
+        self.note.setVisible(bool(it.get("note")))
+        self.link_row.addStretch()
+        for name, url in links(it["term"], it.get("lang", "en"), self.native_getter())[:3]:
+            b = QPushButton(name)
+            b.setFlat(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(f"QPushButton {{ border: none; background: transparent; color: {T.ACCENT}; "
+                            "min-height: 20px; padding: 0; text-decoration: underline; }}")
+            b.clicked.connect(lambda _=False, u=url: open_url(u))
+            self.link_row.addWidget(b)
+        self.link_row.addWidget(label("Backspace — назад", 13, 400, T.MUTED))
+        self.link_row.addStretch()
+        for nxt in self.deck[self.i + 1:self.i + 6]:
+            box = QFrame()
+            box.setObjectName("FilmCard")
+            bl = QHBoxLayout(box)
+            bl.setContentsMargins(14, 10, 14, 10)
+            t = ElidedLabel(nxt["term"], 14, 600, T.TEXT2)
+            t.setFont(T.head_font(14, 600))
+            bl.addWidget(t, 1)
+            bl.addWidget(label(nxt["cefr"], 12, 700, T.MUTED))
+            self.next_box.addWidget(box)
 
     def reveal(self):
-        it = self.current()
-        if not it:
-            return
-        self.revealed = True
-        note = f"<br><span style='color:gray'>{it['note']}</span>" if it.get("note") else ""
-        self.answer.setText(f"<b>{it['translation']}</b><br><span style='font-size:15px'>{it['meaning']}</span>{note}")
+        if self.current():
+            self.answer_stack.setCurrentIndex(1)
 
-    def mark(self, status: str):
+    def do_mark(self, st: str):
         it = self.current()
         if not it:
             return
-        self.marked.emit(it, status)
+        self.mark.emit(it, st)
+        self.session[st] += 1
         self.i += 1
         self.show_card()
 
@@ -508,168 +1234,535 @@ class CardsView(QWidget):
             self.i -= 1
             self.show_card()
 
-    def dict_menu(self):
-        it = self.current()
-        if not it:
-            return
-        menu = QMenu(self)
-        for name, url in links(it["term"], it.get("lang", "en"), self.native_getter()):
-            menu.addAction(name, lambda u=url: open_url(u))
-        menu.exec(self.b_dict.mapToGlobal(self.b_dict.rect().bottomLeft()))
+
+# ================================================================ settings
+class ModelCard(Clickable):
+    def __init__(self, m: tuple):
+        super().__init__("ModelCard")
+        self.mid = m[0]
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(14)
+        self.radio = Radio()
+        lay.addWidget(self.radio)
+        mid = QVBoxLayout()
+        mid.setSpacing(3)
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        idl = label(m[0], 14, 600)
+        idl.setFont(T.font(14, 600, T.MONO_FAMILIES))
+        top.addWidget(idl)
+        if m[1]:
+            top.addWidget(chip(m[1], T.LEARN_TINT, T.LEARN_TEXT, 12, 600))
+        top.addStretch()
+        mid.addLayout(top)
+        mid.addWidget(label(m[2] or "—", 13, 400, T.MUTED, wrap=True))
+        lay.addLayout(mid, 1)
+        right = QVBoxLayout()
+        right.setSpacing(2)
+        if m[3] or m[4]:
+            price = f"${m[3]:.2f} / ${m[4]:.2f}"
+            film = f"фильм ≈ ${(FILM_TOKENS_IN * m[3] + FILM_TOKENS_OUT * m[4]) / 1e6:.2f}"
+        else:
+            price, film = "бесплатно", "на своём ПК"
+        for t, col, px in ((price, T.TEXT, 13), (film, T.MUTED, 12)):
+            lb = label(t, px, 400, col)
+            lb.setAlignment(Qt.AlignRight)
+            right.addWidget(lb)
+        lay.addLayout(right)
+
+    def set_selected(self, on: bool):
+        self.radio.on = on
+        self.radio.update()
+        self.setProperty("selected", "1" if on else "0")
+        repolish(self)
 
 
-# ---------------------------------------------------------------- main window
+class SettingsPage(QWidget):
+    back = Signal()
+    changed = Signal()
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.s = settings
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        bar = QFrame()
+        bar.setObjectName("Header")
+        bar.setAttribute(Qt.WA_StyledBackground, True)
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(20, 10, 20, 10)
+        bl.setSpacing(14)
+        back = button("", "icon", icon="back")
+        back.setToolTip("Назад (Esc)")
+        back.clicked.connect(self.back.emit)
+        bl.addWidget(back)
+        bl.addWidget(label("Настройки ИИ", 18, 700, head=True))
+        bl.addStretch()
+        root.addWidget(bar)
+        sc = QShortcut(QKeySequence("Esc"), self)
+        sc.activated.connect(self.back.emit)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        root.addWidget(scroll, 1)
+        page = QWidget()
+        scroll.setWidget(page)
+        pl = QHBoxLayout(page)
+        pl.setContentsMargins(32, 28, 32, 28)
+        pl.addStretch(1)
+        body = QHBoxLayout()
+        body.setSpacing(24)
+        bw = QWidget()
+        bw.setLayout(body)
+        bw.setMaximumWidth(1180)
+        pl.addWidget(bw, 100)
+        pl.addStretch(1)
+
+        # providers
+        nav = QVBoxLayout()
+        nav.setSpacing(4)
+        navw = QWidget()
+        navw.setLayout(nav)
+        navw.setFixedWidth(240)
+        nav.addWidget(section("  Провайдер"))
+        self.prov_group = QButtonGroup(self)
+        self.prov_btns: dict[str, QPushButton] = {}
+        for name in PROVIDERS:
+            b = QPushButton()
+            b.setObjectName("ProviderBtn")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            bl2 = QHBoxLayout(b)
+            bl2.setContentsMargins(12, 0, 12, 0)
+            nl = label(name, 14)
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            for w in (nl, dot):
+                w.setAttribute(Qt.WA_TransparentForMouseEvents)
+            bl2.addWidget(nl)
+            bl2.addStretch()
+            bl2.addWidget(dot)
+            b.dot = dot
+            b.clicked.connect(lambda _=False, n=name: self.pick_provider(n))
+            self.prov_group.addButton(b)
+            nav.addWidget(b)
+            self.prov_btns[name] = b
+        nav.addWidget(label("Зелёная точка — ключ задан. Ключи хранятся только на этом компьютере.",
+                            12, 400, T.MUTED, wrap=True))
+        nav.addStretch()
+        body.addWidget(navw, 0, Qt.AlignTop)
+
+        # provider details + models
+        center = QVBoxLayout()
+        center.setSpacing(22)
+        cw = QWidget()
+        cw.setLayout(center)
+        cw.setMinimumWidth(480)
+        body.addWidget(cw, 1, Qt.AlignTop)
+        card = QFrame()
+        card.setObjectName("Panel")
+        card.setStyleSheet("QFrame#Panel { border-radius: 14px; }")
+        kl = QVBoxLayout(card)
+        kl.setContentsMargins(22, 22, 22, 22)
+        kl.setSpacing(14)
+        self.prov_title = label("", 22, 700, head=True)
+        kl.addWidget(self.prov_title)
+        kl.addWidget(label("API-ключ", 13, 500, T.TEXT2))
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.Password)
+        self.key.setPlaceholderText("вставь ключ сюда")
+        self.key.editingFinished.connect(self.save_key)
+        self.show_key = button("", "icon", icon="eye")
+        self.show_key.setToolTip("Показать / скрыть")
+        self.show_key.clicked.connect(lambda: self.key.setEchoMode(
+            QLineEdit.Normal if self.key.echoMode() == QLineEdit.Password else QLineEdit.Password))
+        test = button("Проверить", "outline")
+        test.clicked.connect(self.test)
+        kl.addLayout(hbox(self.key, self.show_key, test, spacing=8))
+        self.site = label("", 13, 400, T.MUTED)
+        self.site.setOpenExternalLinks(True)
+        self.site.setTextFormat(Qt.RichText)
+        kl.addWidget(self.site)
+        self.base_row = QWidget()
+        brl = QVBoxLayout(self.base_row)
+        brl.setContentsMargins(0, 0, 0, 0)
+        brl.addWidget(label("Base URL", 13, 500, T.TEXT2))
+        self.base = QLineEdit()
+        self.base.editingFinished.connect(self.save_base)
+        brl.addWidget(self.base)
+        kl.addWidget(self.base_row)
+        center.addWidget(card)
+
+        center.addLayout(hbox(label("Модель", 17, 700, head=True), "stretch",
+                              label("цена за 1M токенов вход / выход · фильм ≈ 20K вход + 45K выход",
+                                    12, 400, T.MUTED)))
+        self.models_box = QVBoxLayout()
+        self.models_box.setSpacing(10)
+        center.addLayout(self.models_box)
+        self.custom = QLineEdit()
+        self.custom.setPlaceholderText("Другая модель — впиши ID и нажми Enter")
+        self.custom.editingFinished.connect(self.save_custom)
+        center.addWidget(self.custom)
+
+        # general
+        side = QVBoxLayout()
+        side.setSpacing(14)
+        sw = QWidget()
+        sw.setLayout(side)
+        sw.setFixedWidth(300)
+        body.addWidget(sw, 0, Qt.AlignTop)
+        gen = QFrame()
+        gen.setObjectName("Panel")
+        gl = QVBoxLayout(gen)
+        gl.setContentsMargins(18, 18, 18, 18)
+        gl.setSpacing(8)
+        gl.addWidget(label("Переводить на", 13, 500, T.TEXT2))
+        self.native = QComboBox()
+        self.native.setEditable(True)
+        for n in NATIVE_LANGS:
+            self.native.addItem(NATIVE_RU.get(n, n), n)
+        idx = self.native.findData(settings.native_language)
+        if idx >= 0:
+            self.native.setCurrentIndex(idx)
+        else:
+            self.native.setCurrentText(settings.native_language)
+        self.native.currentIndexChanged.connect(self.save_general)
+        self.native.lineEdit().editingFinished.connect(self.save_general)
+        gl.addWidget(self.native)
+        gl.addSpacing(6)
+        gl.addWidget(label("Язык фильма", 13, 500, T.TEXT2))
+        self.source = QComboBox()
+        for code, name in UI_NAMES.items():
+            self.source.addItem(name, code)
+        self.source.setCurrentIndex(max(0, self.source.findData(settings.source_language)))
+        self.source.currentIndexChanged.connect(self.save_general)
+        gl.addWidget(self.source)
+        gl.addSpacing(6)
+        gl.addWidget(label("Одиночные слова от уровня", 13, 500, T.TEXT2))
+        seg = QHBoxLayout()
+        seg.setSpacing(4)
+        self.lvl_group = QButtonGroup(self)
+        for lv in CEFR_LEVELS[1:]:
+            b = QPushButton(lv)
+            b.setCheckable(True)
+            b.setProperty("pill", "1")
+            b.setStyleSheet("border-radius: 8px; min-height: 32px; min-width: 0; max-width: 1000px;")
+            b.setCursor(Qt.PointingHandCursor)
+            b.setChecked(lv == settings.min_level)
+            self.lvl_group.addButton(b)
+            b.clicked.connect(lambda _=False, lv=lv: self.save_level(lv))
+            seg.addWidget(b)
+        gl.addLayout(seg)
+        gl.addWidget(label("Идиомы, фразовые глаголы и сленг — всегда", 12, 400, T.MUTED, wrap=True))
+        side.addWidget(gen)
+
+        adv = QFrame()
+        adv.setObjectName("Panel")
+        al = QVBoxLayout(adv)
+        al.setContentsMargins(18, 14, 18, 14)
+        al.setSpacing(8)
+        tog = button("Дополнительно  ▾", "ghost")
+        tog.setFont(T.font(13, 600))
+        al.addWidget(tog)
+        self.adv_body = QWidget()
+        abl = QVBoxLayout(self.adv_body)
+        abl.setContentsMargins(0, 4, 0, 0)
+        abl.setSpacing(6)
+        abl.addWidget(label("Размер фрагмента, символов", 12, 400, T.TEXT2))
+        self.chunk = QSpinBox()
+        self.chunk.setRange(1500, 60000)
+        self.chunk.setSingleStep(1000)
+        self.chunk.setValue(settings.chunk_chars)
+        self.chunk.valueChanged.connect(self.save_general)
+        abl.addWidget(self.chunk)
+        abl.addWidget(label("Параллельных запросов", 12, 400, T.TEXT2))
+        self.par = QSpinBox()
+        self.par.setRange(1, 16)
+        self.par.setValue(settings.parallel)
+        self.par.valueChanged.connect(self.save_general)
+        abl.addWidget(self.par)
+        self.adv_body.hide()
+        tog.clicked.connect(lambda: self.adv_body.setVisible(not self.adv_body.isVisible()))
+        al.addWidget(self.adv_body)
+        side.addWidget(adv)
+        side.addStretch()
+
+        self.model_cards: list[ModelCard] = []
+        self.pick_provider(settings.provider, save=False)
+
+    # ---- provider / model
+    def pick_provider(self, name: str, save: bool = True):
+        self.s.provider = name
+        self.prov_btns[name].setChecked(True)
+        p = PROVIDERS[name]
+        self.prov_title.setText(name)
+        self.key.setText(self.s.api_keys.get(name, ""))
+        self.key.setEchoMode(QLineEdit.Password)
+        self.site.setText(f"Ключ можно получить: <a href='{p['site']}' style='color:{T.ACCENT}'>{p['site']}</a>"
+                          if p.get("site") else "")
+        self.base.setText(self.s.base_urls.get(name) or p["base_url"])
+        self.base_row.setVisible(p["kind"] != "anthropic")
+        clear_layout(self.models_box)
+        self.model_cards = []
+        for m in p["models"]:
+            mc = ModelCard(m)
+            mc.clicked.connect(lambda mid=m[0]: self.pick_model(mid))
+            self.models_box.addWidget(mc)
+            self.model_cards.append(mc)
+        cur = self.s.model
+        known = any(m[0] == cur for m in p["models"])
+        self.custom.setText("" if known else cur)
+        self._mark_model(cur)
+        self.refresh_dots()
+        if save:
+            self._save()
+
+    def _mark_model(self, mid):
+        for mc in self.model_cards:
+            mc.set_selected(mc.mid == mid)
+
+    def pick_model(self, mid: str):
+        self.s.models[self.s.provider] = mid
+        self.custom.setText("")
+        self._mark_model(mid)
+        self._save()
+
+    def save_custom(self):
+        mid = self.custom.text().strip()
+        if mid:
+            self.s.models[self.s.provider] = mid
+            self._mark_model(mid)
+            self._save()
+
+    def save_key(self):
+        self.s.api_keys[self.s.provider] = self.key.text().strip()
+        self.refresh_dots()
+        self._save()
+
+    def save_base(self):
+        url = self.base.text().strip()
+        if url and url != PROVIDERS[self.s.provider]["base_url"]:
+            self.s.base_urls[self.s.provider] = url
+        else:
+            self.s.base_urls.pop(self.s.provider, None)
+        self._save()
+
+    def save_level(self, lv: str):
+        self.s.min_level = lv
+        self._save()
+
+    def save_general(self, *_):
+        data = self.native.currentData()
+        txt = self.native.currentText().strip()
+        self.s.native_language = data if data and NATIVE_RU.get(data) == txt else (txt or "Russian")
+        self.s.source_language = self.source.currentData() or "auto"
+        self.s.chunk_chars = self.chunk.value()
+        self.s.parallel = self.par.value()
+        self._save()
+
+    def refresh_dots(self):
+        for name, b in self.prov_btns.items():
+            ok = bool(self.s.api_keys.get(name)) or "localhost" in (PROVIDERS[name]["base_url"] or "")
+            b.dot.setStyleSheet(f"background: {T.ACCENT if ok else T.BORDER_STRONG}; border-radius: 4px;")
+
+    def _save(self):
+        self.s.save()
+        self.changed.emit()
+
+    def test(self):
+        self.save_key()
+        self.save_base()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            ans = ping(self.s)
+            QMessageBox.information(self, "Работает", f"{self.s.provider} · {self.s.model} отвечает:\n{ans}")
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Ошибка", str(e))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+
+# ================================================================ main window
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = Settings.load()
         self.store = Store()
-        self.path: str | None = None
         self.worker: AnalyzeWorker | None = None
+        self.film: dict | None = None  # {"path","title","lang","text_hash","params"}
+        self.source_id: str | None = None
+        self.pending_path: str | None = None
+        self.prev_page = 0
 
         self.setWindowTitle("Gorilla — словарь фильма")
         self.setWindowIcon(app_icon())
-        self.resize(1280, 780)
+        self.resize(1320, 840)
+        self.setMinimumSize(1100, 680)
         self.setAcceptDrops(True)
 
-        # toolbar
-        tb = QToolBar()
-        tb.setMovable(False)
-        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
-        self.addToolBar(tb)
-        self.a_open = QAction("📂 Открыть фильм / субтитры", self, shortcut=QKeySequence.Open, triggered=self.open_file)
-        self.a_redo = QAction("↻ Анализировать заново", self, triggered=lambda: self.analyze(force=True))
-        self.a_cancel = QAction("✕ Отмена", self, triggered=self.cancel)
-        self.a_export = QAction("⤓ Экспорт", self, triggered=self.export)
-        self.a_settings = QAction("⚙ Настройки", self, triggered=self.open_settings)
-        for a in (self.a_open, self.a_redo, self.a_cancel, self.a_export, self.a_settings):
-            tb.addAction(a)
-        self.a_cancel.setEnabled(False)
-        self.a_redo.setEnabled(False)
-        self.provider_lbl = QLabel()
-        self.provider_lbl.setStyleSheet("color: gray; padding-left: 16px")
-        tb.addWidget(self.provider_lbl)
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        rl = QVBoxLayout(root)
+        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setSpacing(0)
+        self.header = Header()
+        rl.addWidget(self.header)
+        self.busy = QProgressBar()
+        self.busy.setObjectName("Busy")
+        self.busy.setTextVisible(False)
+        self.busy.setFixedHeight(3)
+        self.busy.hide()
+        rl.addWidget(self.busy)
+        self.pages = QStackedWidget()
+        rl.addWidget(self.pages, 1)
 
-        # filters
-        self.search = QLineEdit(placeholderText="Поиск…")
-        self.search.setClearButtonEnabled(True)
-        self.kind = QComboBox()
-        self.kind.addItem("Все типы", "")
-        for k in KINDS:
-            self.kind.addItem(KIND_RU[k], k)
-        self.level = QComboBox()
-        self.level.addItem("Любой уровень", "")
-        for lv in CEFR_LEVELS:
-            self.level.addItem(f"от {lv}", lv)
-        self.sort = QComboBox()
-        for title, key in SORT_MODES:
-            self.sort.addItem(title, key)
-        self.hide_known = QCheckBox("Скрыть «знаю» и «игнор»")
-        self.hide_known.setChecked(self.settings.hide_known)
-        self.only_learn = QCheckBox("Только «учить»")
-        self.counter = QLabel()
-        frow = QHBoxLayout()
-        frow.addWidget(self.search, 2)
-        frow.addWidget(self.kind)
-        frow.addWidget(self.level)
-        frow.addWidget(QLabel("Сортировка:"))
-        frow.addWidget(self.sort)
-        frow.addWidget(self.hide_known)
-        frow.addWidget(self.only_learn)
-        frow.addStretch()
-        frow.addWidget(self.counter)
+        self.start = StartPage()
+        self.model = WordsModel()
+        native = lambda: self.settings.native_language  # noqa: E731
+        self.work = QWidget()
+        wl = QHBoxLayout(self.work)
+        wl.setContentsMargins(0, 0, 0, 0)
+        wl.setSpacing(0)
+        self.sidebar = Sidebar()
+        wl.addWidget(self.sidebar)
+        self.modes = QStackedWidget()
+        self.listp = ListPage(self.model, native)
+        self.cards = CardsPage(native)
+        self.modes.addWidget(self.listp)
+        self.modes.addWidget(self.cards)
+        wl.addWidget(self.modes, 1)
+        self.settings_page = SettingsPage(self.settings)
+        for p in (self.start, self.work, self.settings_page):
+            self.pages.addWidget(p)
 
-        # table
-        self.model = ItemsModel(self.store)
-        self.proxy = Proxy()
-        self.proxy.setSourceModel(self.model)
-        self.proxy.hide_known = self.settings.hide_known
-        self.table = QTableView()
-        self.table.setModel(self.proxy)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table.setAlternatingRowColors(True)
-        self.table.setWordWrap(False)
-        self.table.verticalHeader().setVisible(False)
-        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.table.customContextMenuRequested.connect(self.table_menu)
-        self.table.doubleClicked.connect(self.open_default_dict)
-        self.table.setSortingEnabled(False)
-        hh = self.table.horizontalHeader()
-        hh.setSectionsClickable(True)
-        hh.sectionClicked.connect(self.header_sort)
-        for c, w in ((C_STATUS, 80), (C_TERM, 220), (C_KIND, 100), (C_CEFR, 50), (C_DIFF, 60), (C_FREQ, 140),
-                     (C_COUNT, 80), (C_TR, 200), (C_MEAN, 300)):
-            self.table.setColumnWidth(c, w)
-        hh.setSectionResizeMode(C_EX, QHeaderView.Stretch)
+        # wiring
+        h = self.header
+        h.open.clicked.connect(self.open_file)
+        h.settings.clicked.connect(self.show_settings)
+        h.export.clicked.connect(self.export)
+        h.cancel.clicked.connect(self.cancel)
+        h.home.clicked.connect(self.show_start)
+        h.mode.changed.connect(self.set_mode)
+        self.start.open_file.connect(self.open_file)
+        self.start.open_folder.connect(self.open_folder)
+        self.start.open_film.connect(self.open_film)
+        self.start.remove_film.connect(self.remove_film)
+        self.sidebar.open_film.connect(self.open_film)
+        self.settings_page.back.connect(self.close_settings)
+        self.settings_page.changed.connect(self.update_status)
+        lp = self.listp
+        lp.search.textChanged.connect(lambda t: self.set_filter(search=t.strip().lower()))
+        lp.status.changed.connect(lambda i: self.set_filter(status=STATUS_FILTERS[i]))
+        lp.kind.currentIndexChanged.connect(lambda _: self.set_filter(kind=lp.kind.currentData()))
+        lp.sort.currentIndexChanged.connect(self.sort_changed)
+        lp.selection_changed.connect(self.show_detail)
+        lp.view.customContextMenuRequested.connect(self.list_menu)
+        lp.view.doubleClicked.connect(lambda _: self.open_dict())
+        lp.detail.mark.connect(lambda st: self.mark_selected(st))
+        self.cards.mark.connect(lambda it, st: self.mark([it], st))
         for keys, st in ((("1",), STATUS_KNOWN), (("2",), STATUS_LEARN), (("3",), STATUS_IGNORE),
-                         (("0", "Backspace"), STATUS_NEW)):
+                         (("0", "Backspace", "Delete"), STATUS_NEW)):
             for k in keys:
-                sc = QShortcut(QKeySequence(k), self.table)
+                sc = QShortcut(QKeySequence(k), lp.view)
                 sc.setContext(Qt.WidgetShortcut)
-                sc.activated.connect(lambda s=st: self.mark_selected(s))
-        sc = QShortcut(QKeySequence("Return"), self.table)
-        sc.setContext(Qt.WidgetShortcut)
-        sc.activated.connect(lambda: self.open_default_dict(self.table.currentIndex()))
+                sc.activated.connect(lambda st=st: self.mark_selected(st))
+        for k in ("Return", "Enter"):
+            sc = QShortcut(QKeySequence(k), lp.view)
+            sc.setContext(Qt.WidgetShortcut)
+            sc.activated.connect(self.open_dict)
+        QShortcut(QKeySequence.Open, self, activated=self.open_file)
+        QShortcut(QKeySequence("Ctrl+F"), self, activated=lambda: (self.set_mode(0), lp.search.setFocus()))
 
-        hint = QLabel("Клавиши: <b>1</b> знаю · <b>2</b> учить · <b>3</b> игнор · <b>0</b> сброс · "
-                      "<b>Enter</b>/двойной клик — Cambridge · правый клик — другие словари")
-        hint.setStyleSheet("color: gray")
-
-        list_tab = QWidget()
-        ll = QVBoxLayout(list_tab)
-        ll.addLayout(frow)
-        ll.addWidget(self.table)
-        ll.addWidget(hint)
-
-        self.cards = CardsView(lambda: self.settings.native_language)
-        self.cards.marked.connect(self.card_marked)
-
-        self.tabs = QTabWidget()
-        self.tabs.addTab(list_tab, "Список")
-        self.tabs.addTab(self.cards, "Карточки")
-        self.tabs.currentChanged.connect(self.tab_changed)
-
-        self.empty = QLabel("🦍\n\nПеретащи сюда файл фильма (.mkv, .mp4) или субтитры (.srt, .vtt, .ass)\n"
-                            "или нажми «Открыть»")
-        self.empty.setAlignment(Qt.AlignCenter)
-        self.empty.setStyleSheet("font-size: 18px; color: gray")
-
-        self.stack = QStackedWidget()
-        self.stack.addWidget(self.empty)
-        self.stack.addWidget(self.tabs)
-        self.setCentralWidget(self.stack)
-
-        self.status_lbl = QLabel()
-        self.bar = QProgressBar()
-        self.bar.setMaximumWidth(260)
-        self.bar.hide()
-        self.statusBar().addWidget(self.status_lbl, 1)
-        self.statusBar().addPermanentWidget(self.bar)
-
-        self.search.textChanged.connect(self.filters_changed)
-        self.kind.currentIndexChanged.connect(self.filters_changed)
-        self.level.currentIndexChanged.connect(self.filters_changed)
-        self.hide_known.toggled.connect(self.filters_changed)
-        self.only_learn.toggled.connect(self.filters_changed)
-        self.sort.currentIndexChanged.connect(self.sort_changed)
-        self.update_provider_label()
-        self.update_counter()
-
+        self.refresh_library()
+        self.update_status()
+        self.pages.setCurrentWidget(self.start)
         if not self.settings.api_key and "localhost" not in self.settings.base_url:
-            self.status_lbl.setText("Сначала укажи провайдера и API-ключ в ⚙ Настройках.")
-        # warm up the slow SDK imports in the background so the first analysis doesn't stall
+            QTimer.singleShot(400, lambda: self.header.status.setText("Сначала выбери ИИ и вставь ключ — ⚙ справа"))
         threading.Thread(target=preload, daemon=True).start()
 
-    # ---- file / analysis
+    # ---- pages
+    def show_start(self):
+        if self.pages.currentWidget() is self.settings_page:
+            return
+        self.refresh_library()
+        self.pages.setCurrentWidget(self.start)
+        self.header.mode.hide()
+        self.header.export.hide()
+        self.header.file.hide()
+
+    def show_work(self):
+        self.pages.setCurrentWidget(self.work)
+        self.header.mode.show()
+        self.header.export.show()
+        self.header.file.show()
+
+    def show_settings(self):
+        self.prev_page = self.pages.currentIndex()
+        self.header.hide()
+        self.pages.setCurrentWidget(self.settings_page)
+
+    def close_settings(self):
+        self.header.show()
+        self.pages.setCurrentIndex(self.prev_page)
+        self.update_status()
+
+    def set_mode(self, i: int):
+        self.header.mode.set_index(i)
+        if i == 1:
+            deck = [it for it in self.model.view if self.model.st(it) in (STATUS_NEW, STATUS_LEARN)]
+            if self.model.flt["status"] in ("known",):
+                deck = list(self.model.view)
+            self.cards.set_deck(deck)
+            self.modes.setCurrentWidget(self.cards)
+            self.cards.setFocus()
+        else:
+            self.model.rebuild()
+            self.update_counts()
+            self.modes.setCurrentWidget(self.listp)
+            self.listp.view.setFocus()
+            self.select_row(0)
+        self.update_status()
+
+    # ---- library
+    def refresh_library(self):
+        films = self.store.films()
+        sts = self.store.statuses()
+        self.start.refresh(films, sts)
+        self.sidebar.refresh(films, sts, self.film["path"] if self.film else None)
+
+    def remove_film(self, f: dict):
+        self.store.remove_film(f["path"])
+        self.refresh_library()
+
+    def open_film(self, f: dict):
+        if f["items"] is not None:
+            self.film = {k: f[k] for k in ("path", "title", "lang", "text_hash", "params")}
+            self.show_items(f["items"], cached=True)
+        elif Path(f["path"]).exists():
+            self.load(f["path"])
+        else:
+            QMessageBox.warning(self, "Gorilla", f"Файл не найден:\n{f['path']}")
+
+    # ---- open / analyze
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
+            self.start.set_drag_hover(True)
+
+    def dragLeaveEvent(self, e):
+        self.start.set_drag_hover(False)
 
     def dropEvent(self, e):
-        urls = e.mimeData().urls()
-        if urls:
-            self.load(urls[0].toLocalFile())
+        self.start.set_drag_hover(False)
+        urls = [u.toLocalFile() for u in e.mimeData().urls()]
+        dirs = [u for u in urls if Path(u).is_dir()]
+        if dirs:
+            self.add_folder(dirs[0])
+        elif urls:
+            self.load(urls[0])
 
     def open_file(self):
         exts = " ".join(f"*{x}" for x in sorted(SUB_EXT | VIDEO_EXT))
@@ -677,7 +1770,28 @@ class MainWindow(QMainWindow):
         if path:
             self.load(path)
 
+    def open_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Папка с сезоном")
+        if d:
+            self.add_folder(d)
+
+    def add_folder(self, d: str):
+        files = sorted(p for p in Path(d).iterdir() if p.suffix.lower() in VIDEO_EXT | SUB_EXT)
+        videos = {p.stem for p in files if p.suffix.lower() in VIDEO_EXT}
+        # subtitle files that belong to a video are picked up automatically when the video is opened
+        files = [p for p in files if p.suffix.lower() in VIDEO_EXT or p.stem.split(".")[0] not in videos]
+        if not files:
+            QMessageBox.information(self, "Gorilla", "В папке нет видео или субтитров.")
+            return
+        for p in reversed(files):
+            self.store.add_film(str(p), p.name)
+        self.refresh_library()
+        self.show_start()
+        self.header.status.setText(f"Добавлено в библиотеку: {len(files)}. Открывай по одной.")
+
     def load(self, path: str):
+        if self.worker and self.worker.isRunning():
+            return
         self.source_id = None
         if Path(path).suffix.lower() in VIDEO_EXT:
             try:
@@ -686,12 +1800,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, "Gorilla", str(e))
                 return
             usable = [x for x in sources if x["usable"]]
-            if len(usable) > 1 or (sources and not usable):
-                if not usable:
-                    QMessageBox.warning(self, "Gorilla", "В видео нет текстовых субтитров:\n\n"
-                                        + "\n".join(x["label"] for x in sources)
-                                        + "\n\nСкачай .srt отдельно и открой его.")
-                    return
+            if sources and not usable:
+                QMessageBox.warning(self, "Gorilla", "В видео нет текстовых субтитров:\n\n"
+                                    + "\n".join(x["label"] for x in sources)
+                                    + "\n\nСкачай .srt отдельно и открой его.")
+                return
+            if len(usable) > 1:
                 labels = [x["label"] for x in usable]
                 unusable = [x["label"] for x in sources if not x["usable"]]
                 hint = "Какие субтитры разбирать?"
@@ -703,209 +1817,219 @@ class MainWindow(QMainWindow):
                 self.source_id = usable[labels.index(choice)]["id"]
             elif usable:
                 self.source_id = usable[0]["id"]
-        self.path = path
-        self.a_redo.setEnabled(True)
+        self.pending_path = path
         self.analyze(force=False)
 
     def analyze(self, force: bool):
-        if not self.path or (self.worker and self.worker.isRunning()):
+        if not self.pending_path:
             return
-        if force and QMessageBox.question(
-            self, "Заново?", "Отправить субтитры в ИИ ещё раз (потратит токены)?") != QMessageBox.Yes:
-            return
-        self.setWindowTitle(f"Gorilla — {Path(self.path).name}")
-        self.worker = AnalyzeWorker(self.path, self.settings, self.store, force, getattr(self, "source_id", None))
+        self.worker = AnalyzeWorker(self.pending_path, self.settings, self.store, force, self.source_id)
         self.worker.progress.connect(self.on_progress)
         self.worker.done.connect(self.on_done)
         self.worker.failed.connect(self.on_failed)
         self.worker.finished.connect(self.on_finished)
-        self.a_open.setEnabled(False)
-        self.a_cancel.setEnabled(True)
-        self.bar.setRange(0, 0)
-        self.bar.show()
+        self.header.open.setEnabled(False)
+        self.header.cancel.show()
+        self.busy.setRange(0, 0)
+        self.busy.show()
+        self.header.status.setText(f"Открываю {Path(self.pending_path).name}…")
         self.worker.start()
 
     def cancel(self):
         if self.worker:
             self.worker.cancel()
-            self.status_lbl.setText("Отменяю… (дожидаюсь уже отправленных запросов)")
+            self.header.status.setText("Отменяю… дожидаюсь уже отправленных запросов")
 
     def on_progress(self, done: int, total: int, msg: str):
         if total:
-            self.bar.setRange(0, total)
-            self.bar.setValue(done)
-        self.status_lbl.setText(msg)
+            self.busy.setRange(0, total)
+            self.busy.setValue(done)
+        self.header.status.setText(msg)
 
-    def on_done(self, items: list, cached: bool):
-        self.model.set_items(items)
-        self.stack.setCurrentWidget(self.tabs)
-        self.proxy.resort()
-        self.update_counter()
-        st = self.model.status
-        new = sum(1 for it in items if it["key"] not in st)
-        self.status_lbl.setText(
-            f"{Path(self.path).name} ({LANGS.get(self.worker.lang, LANGS['en'])[1]}): {len(items)} слов и выражений, "
-            f"из них новых для тебя — {new}" + ("  (из кэша, токены не потрачены)" if cached else ""))
-        if self.tabs.currentWidget() is self.cards:
-            self.tab_changed()
+    def on_done(self, items: list, cached: bool, lang: str, h: str, params: str):
+        p = Path(self.pending_path)
+        self.store.add_film(str(p), p.name, lang, h, params)
+        self.film = {"path": str(p), "title": p.name, "lang": lang, "text_hash": h, "params": params}
+        self.show_items(items, cached)
 
     def on_failed(self, msg: str):
-        self.status_lbl.setText("Ошибка: " + msg.splitlines()[0])
-        QMessageBox.warning(self, "Gorilla", msg)
+        self.header.status.setText("Ошибка: " + msg.splitlines()[0])
+        if msg != "Отменено.":
+            QMessageBox.warning(self, "Gorilla", msg)
 
     def on_finished(self):
-        self.a_open.setEnabled(True)
-        self.a_cancel.setEnabled(False)
-        self.bar.hide()
+        self.header.open.setEnabled(True)
+        self.header.cancel.hide()
+        self.busy.hide()
 
-    # ---- filters / sort
-    def filters_changed(self):
-        p = self.proxy
-        p.search = self.search.text().strip().lower()
-        p.kind = self.kind.currentData()
-        p.min_level = self.level.currentData()
-        p.hide_known = self.hide_known.isChecked()
-        p.only_learn = self.only_learn.isChecked()
-        if self.settings.hide_known != p.hide_known:
-            self.settings.hide_known = p.hide_known
-            self.settings.save()
-        p.refilter()
-        self.update_counter()
+    def show_items(self, items: list, cached: bool):
+        self.cached = cached
+        self.model.set_items(items, self.store.statuses())
+        self.listp.status.set_index(0)
+        self.model.flt["status"] = "new"
+        if self.model.counts()["new"] == 0:
+            self.listp.status.set_index(3)
+            self.model.flt["status"] = "all"
+        self.model.rebuild()
+        self.header.file.setText("  " + self.film["title"])
+        self.refresh_library()
+        self.show_work()
+        self.set_mode(0)
+
+    # ---- list
+    def set_filter(self, **kw):
+        self.model.flt.update(kw)
+        self.model.rebuild()
+        self.update_counts()
+        self.select_row(0)
 
     def sort_changed(self):
-        mode = self.sort.currentData()
+        mode = self.listp.sort.currentData()
         if mode == "shuffle":
-            self.model.reshuffle()
-        self.proxy.mode = mode
-        self.proxy.resort()
-        self.table.horizontalHeader().setSortIndicatorShown(False)
+            for it in self.model.items:
+                it["rand"] = random.random()
+        self.model.mode = mode
+        self.model.rebuild()
+        self.select_row(0)
 
-    def header_sort(self, col: int):
-        hh = self.table.horizontalHeader()
-        order = Qt.DescendingOrder if (self.proxy.mode == "column" and self.proxy.sortColumn() == col
-                                       and self.proxy.sortOrder() == Qt.AscendingOrder) else Qt.AscendingOrder
-        self.proxy.mode = "column"
-        self.proxy.sort(col, order)
-        hh.setSortIndicatorShown(True)
-        hh.setSortIndicator(col, order)
-
-    def update_counter(self):
-        total = len(self.model.items)
-        st = self.model.status
-        known = sum(1 for it in self.model.items if st.get(it["key"]) in (STATUS_KNOWN, STATUS_IGNORE))
-        c = self.store.counts()
-        self.counter.setText(
-            f"Показано {self.proxy.rowCount()} из {total} · уже знаешь {known} · "
-            f"в базе: знаю {c.get(STATUS_KNOWN, 0)}, учить {c.get(STATUS_LEARN, 0)}")
-
-    def update_provider_label(self):
-        s = self.settings
-        src = "язык фильма: авто" if s.source_language not in LANGS else f"язык фильма: {LANGS[s.source_language][1]}"
-        self.provider_lbl.setText(
-            f"ИИ: {s.provider} · {s.model} · {src} · перевод: {s.native_language} · слова от {s.min_level}")
-
-    # ---- marking
-    def selected_rows(self) -> list[int]:
-        return sorted({self.proxy.mapToSource(i).row() for i in self.table.selectionModel().selectedRows()})
-
-    def mark_selected(self, status: str):
-        rows = self.selected_rows()
-        if not rows:
-            return
-        cur = self.table.currentIndex().row()
-        self.model.set_status(rows, status, Path(self.path or "").name)
-        self.proxy.refilter()
-        self.update_counter()
-        # keep the cursor roughly where it was so you can mark rapidly with the keyboard
-        n = self.proxy.rowCount()
+    def select_row(self, row: int):
+        v = self.listp.view
+        n = self.model.rowCount()
         if n:
-            r = min(cur if self.proxy.hide_known and status in (STATUS_KNOWN, STATUS_IGNORE) else cur + 1, n - 1)
-            self.table.selectRow(max(r, 0))
+            idx = self.model.index(max(0, min(row, n - 1)))
+            v.setCurrentIndex(idx)
+            v.scrollTo(idx)
+        self.show_detail()
 
-    def card_marked(self, item: dict, status: str):
-        row = self.model.items.index(item)
-        self.model.set_status([row], status, Path(self.path or "").name)
-        self.update_counter()
-
-    def tab_changed(self, *_):
-        if self.tabs.currentWidget() is self.cards:
-            self.proxy.refilter()
-            deck = [self.model.items[self.proxy.mapToSource(self.proxy.index(r, 0)).row()]
-                    for r in range(self.proxy.rowCount())]
-            deck = [it for it in deck if self.model.st(it) in (STATUS_NEW, STATUS_LEARN)]
-            self.cards.set_deck(deck)
-            self.cards.setFocus()
+    def show_detail(self):
+        idx = self.listp.view.currentIndex()
+        if idx.isValid() and idx.row() < len(self.model.view):
+            it = self.model.view[idx.row()]
+            self.listp.detail.show_item(it, self.model.st(it))
         else:
-            self.proxy.refilter()
-            self.update_counter()
+            self.listp.detail.show_item(None, STATUS_NEW)
 
-    # ---- dictionaries
-    def open_default_dict(self, idx: QModelIndex):
-        if idx.isValid():
-            it = self.model.items[self.proxy.mapToSource(idx).row()]
-            open_url(links(it["term"], it.get("lang", "en"), self.settings.native_language)[0][1])
+    def update_counts(self):
+        c = self.model.counts()
+        self.listp.status.set_labels([f"Новые {c['new']}", f"Учу {c['learn']}", f"Знаю {c['known']}",
+                                      f"Все {c['all']}"])
+        mins = max(1, round(c["new"] * 6 / 60)) if c["new"] else 0
+        tail = f" · примерно {plural(mins, 'минута', 'минуты', 'минут')} разобрать" if mins else ""
+        self.listp.summary.setText(f"Показано {len(self.model.view)} · новых {c['new']} из {c['all']}{tail}")
 
-    def table_menu(self, pos):
-        idx = self.table.indexAt(pos)
+    def mark(self, items: list[dict], st: str):
+        src = self.film["title"] if self.film else ""
+        for it in items:
+            self.store.set_status(it, st, src)
+            if st == STATUS_NEW:
+                self.model.status.pop(it["key"], None)
+            else:
+                self.model.status[it["key"]] = st
+        if self.modes.currentWidget() is self.listp:
+            self.model.rebuild()
+        self.update_counts()
+        self.refresh_library()
+
+    def mark_selected(self, st: str):
+        items = self.listp.current_items()
+        if not items:
+            return
+        row = self.listp.view.currentIndex().row()
+        self.mark(items, st)
+        # keep the cursor in place: the marked row usually leaves the filtered view
+        still = [it for it in items if it in self.model.view]
+        self.select_row(row + 1 if still else row)
+
+    def open_dict(self):
+        items = self.listp.current_items()
+        if items:
+            open_url(links(items[0]["term"], items[0].get("lang", "en"), self.settings.native_language)[0][1])
+
+    def list_menu(self, pos):
+        idx = self.listp.view.indexAt(pos)
         if not idx.isValid():
             return
-        it = self.model.items[self.proxy.mapToSource(idx).row()]
-        menu = QMenu(self)
-        menu.addAction("✓ Знаю  [1]", lambda: self.mark_selected(STATUS_KNOWN))
-        menu.addAction("★ Учить  [2]", lambda: self.mark_selected(STATUS_LEARN))
-        menu.addAction("— Игнор  [3]", lambda: self.mark_selected(STATUS_IGNORE))
-        menu.addAction("Сбросить  [0]", lambda: self.mark_selected(STATUS_NEW))
-        menu.addSeparator()
+        if not self.listp.view.selectionModel().isSelected(idx):
+            self.listp.view.setCurrentIndex(idx)
+        it = self.model.view[idx.row()]
+        m = QMenu(self)
+        m.addAction("Знаю · 1", lambda: self.mark_selected(STATUS_KNOWN))
+        m.addAction("Учу · 2", lambda: self.mark_selected(STATUS_LEARN))
+        m.addAction("Игнор · 3", lambda: self.mark_selected(STATUS_IGNORE))
+        m.addAction("Сбросить · 0", lambda: self.mark_selected(STATUS_NEW))
+        m.addSeparator()
         for name, url in links(it["term"], it.get("lang", "en"), self.settings.native_language):
-            menu.addAction(f"🔗 {name}", lambda u=url: open_url(u))
-        menu.addSeparator()
-        menu.addAction("Копировать", lambda: QApplication.clipboard().setText(
+            m.addAction(name, lambda u=url: open_url(u))
+        m.addSeparator()
+        m.addAction("Копировать", lambda: QApplication.clipboard().setText(
             f"{it['term']} — {it['translation']}\n{it['meaning']}\n«{it['example']}»"))
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        m.addAction("Разобрать фильм заново (потратит токены)", self.reanalyze)
+        m.exec(self.listp.view.viewport().mapToGlobal(pos))
 
-    # ---- settings / export
-    def open_settings(self):
-        dlg = SettingsDialog(self.settings, self)
-        if dlg.exec():
-            self.settings = dlg.result_settings()
-            self.settings.save()
-            self.update_provider_label()
-            self.status_lbl.setText("Настройки сохранены.")
-
-    def export(self):
-        rows = [self.model.items[self.proxy.mapToSource(self.proxy.index(r, 0)).row()]
-                for r in range(self.proxy.rowCount())]
-        if not rows:
-            QMessageBox.information(self, "Экспорт", "Нечего экспортировать — список пуст (проверь фильтры).")
+    def reanalyze(self):
+        if not self.film or not Path(self.film["path"]).exists():
+            QMessageBox.information(self, "Gorilla", "Исходный файл не найден.")
             return
-        base = Path(self.path).stem if self.path else "gorilla"
-        path, flt = QFileDialog.getSaveFileName(
-            self, "Экспорт видимого списка", f"{base}.csv",
-            "CSV для Excel (*.csv);;Anki — импорт текста (*.txt)")
+        if QMessageBox.question(self, "Заново?", "Отправить субтитры в ИИ ещё раз?") == QMessageBox.Yes:
+            self.pending_path = self.film["path"]
+            self.analyze(force=True)
+
+    # ---- status line
+    def update_status(self):
+        if self.worker and self.worker.isRunning():
+            return
+        s = self.settings
+        if self.pages.currentWidget() is self.work and self.modes.currentWidget() is self.cards and self.cards.deck:
+            self.header.status.setText(f"Осталось примерно {plural(self.cards.remaining_minutes(), 'минута', 'минуты', 'минут')}")
+            return
+        bits = [s.provider, s.model]
+        ch = cost_hint(s.model, s.preset)
+        if ch:
+            bits.append(ch)
+        if self.pages.currentWidget() is self.work and getattr(self, "cached", False):
+            bits.append("из кэша")
+        if self.film and self.pages.currentWidget() is self.work:
+            bits.append(LANGS.get(self.film.get("lang") or "en", LANGS["en"])[1])
+        self.header.status.setText(" · ".join(bits))
+
+    # ---- export
+    def export(self):
+        rows = list(self.model.view)
+        if not rows:
+            QMessageBox.information(self, "Экспорт", "Список пуст — поменяй фильтры.")
+            return
+        base = Path(self.film["title"]).stem if self.film else "gorilla"
+        path, flt = QFileDialog.getSaveFileName(self, "Экспорт показанного списка", f"{base}.csv",
+                                                "CSV для Excel (*.csv);;Anki — импорт текста (*.txt)")
         if not path:
             return
         if flt.startswith("Anki") or path.lower().endswith(".txt"):
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write("#separator:tab\n#html:true\n")
                 for it in rows:
-                    back = f"<b>{it['translation']}</b><br>{it['meaning']}"
+                    back = f"<b>{html.escape(it['translation'])}</b><br>{html.escape(it['meaning'])}"
                     if it.get("note"):
-                        back += f"<br><small>{it['note']}</small>"
-                    back += f"<br><i>{it['example']}</i>"
+                        back += f"<br><small>{html.escape(it['note'])}</small>"
+                    back += f"<br><i>{html.escape(it['example'])}</i>"
                     f.write(f"{it['term']}\t{back.replace(chr(9), ' ')}\n")
         else:
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
                 w = csv.writer(f, delimiter=";")
-                w.writerow(["term", "translation", "meaning", "kind", "cefr", "difficulty", "zipf",
-                            "count", "example", "note", "status"])
+                w.writerow(["term", "translation", "meaning", "kind", "cefr", "difficulty", "zipf", "count",
+                            "example", "note", "status"])
                 for it in rows:
                     w.writerow([it["term"], it["translation"], it["meaning"], it["kind"], it["cefr"],
                                 it["difficulty"], it["zipf"], it["count"], it["example"], it.get("note", ""),
                                 self.model.st(it)])
-        self.status_lbl.setText(f"Экспортировано {len(rows)} → {path}")
+        self.header.status.setText(f"Экспортировано {len(rows)} → {Path(path).name}")
 
     def closeEvent(self, e):
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
             self.worker.wait(3000)
         super().closeEvent(e)
+
+    def event(self, e):
+        if e.type() == QEvent.WindowActivate and self.pages.currentWidget() is self.start:
+            self.refresh_library()
+        return super().event(e)

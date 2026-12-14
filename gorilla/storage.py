@@ -29,6 +29,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS cache(
                 text_hash TEXT, params TEXT, title TEXT, items TEXT, created REAL,
                 PRIMARY KEY(text_hash, params));
+            CREATE TABLE IF NOT EXISTS films(
+                path TEXT PRIMARY KEY, title TEXT, lang TEXT, text_hash TEXT, params TEXT, opened REAL);
             """
         )
         self.db.commit()
@@ -73,3 +75,29 @@ class Store:
                 (text_hash, params, title, json.dumps(items, ensure_ascii=False), time.time()),
             )
             self.db.commit()
+
+    # ---- library (films the user opened or queued from a season folder) ----
+    def add_film(self, path: str, title: str, lang: str = "", text_hash: str = "", params: str = "") -> None:
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO films VALUES(?,?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET title=excluded.title, "
+                "lang=COALESCE(NULLIF(excluded.lang,''), lang), text_hash=COALESCE(NULLIF(excluded.text_hash,''), "
+                "text_hash), params=COALESCE(NULLIF(excluded.params,''), params), opened=excluded.opened",
+                (path, title, lang, text_hash, params, time.time()),
+            )
+            self.db.commit()
+
+    def remove_film(self, path: str) -> None:
+        with self._lock:
+            self.db.execute("DELETE FROM films WHERE path=?", (path,))
+            self.db.commit()
+
+    def films(self) -> list[dict]:
+        """Library, most recently opened first, each with its cached items (or None if not analyzed yet)."""
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT f.path, f.title, f.lang, f.text_hash, f.params, f.opened, c.items FROM films f "
+                "LEFT JOIN cache c ON c.text_hash=f.text_hash AND c.params=f.params ORDER BY f.opened DESC"
+            ).fetchall()
+        return [{"path": r[0], "title": r[1], "lang": r[2], "text_hash": r[3], "params": r[4], "opened": r[5],
+                 "items": json.loads(r[6]) if r[6] else None} for r in rows]
