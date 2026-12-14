@@ -5,12 +5,13 @@ import csv
 import html
 import random
 import re
+import sys
 import threading
 from pathlib import Path
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QModelIndex, QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer,
                             QUrl, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
+from PySide6.QtGui import (QColor, QDesktopServices, QGuiApplication, QFontMetrics, QIcon, QKeySequence, QPainter, QPainterPath, QPen,
                            QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
@@ -25,6 +26,7 @@ from .llm import LLMError, ping, preload
 from .storage import STATUS_IGNORE, STATUS_KNOWN, STATUS_LEARN, STATUS_NEW, Store
 from .subtitles import SUB_EXT, VIDEO_EXT, SubtitleError, list_sources, load_any
 
+THEMES = ["system", "light", "dark"]
 NATIVE_LANGS = ["Russian", "Ukrainian", "Kazakh", "Belarusian", "German", "Spanish", "Polish", "Turkish"]
 NATIVE_RU = {"Russian": "Русский", "Ukrainian": "Українська", "Kazakh": "Қазақша", "Belarusian": "Беларуская",
              "German": "Deutsch", "Spanish": "Español", "Polish": "Polski", "Turkish": "Türkçe"}
@@ -52,7 +54,8 @@ def open_url(url: str) -> None:
     QDesktopServices.openUrl(QUrl(url))
 
 
-def glyph_icon(name: str, color: str = T.TEXT, px: int = 16) -> QIcon:
+def glyph_icon(name: str, color: str | None = None, px: int = 16) -> QIcon:
+    color = color or T.TEXT
     pm = QPixmap(px * 2, px * 2)
     pm.setDevicePixelRatio(2)
     pm.fill(Qt.transparent)
@@ -100,7 +103,7 @@ def button(text: str, kind: str = "", icon: str | None = None, icon_color: str |
     if kind:
         b.setProperty("kind", kind)
     if icon:
-        col = icon_color or ("#FFFFFF" if kind == "primary" else T.TEXT2)
+        col = icon_color or (T.ON_ACCENT if kind == "primary" else T.TEXT2)
         b.setIcon(glyph_icon(icon, col, 14))
         b.setIconSize(QSize(14, 14))
     if height:
@@ -174,10 +177,10 @@ def cost_hint(model: str, preset: dict) -> str:
 
 # ================================================================ small widgets
 class ElidedLabel(QLabel):
-    def __init__(self, text="", px=13, weight=400, color=T.TEXT):
+    def __init__(self, text="", px=13, weight=400, color=None):
         super().__init__(text)
         self.setFont(T.font(px, weight))
-        self._color = color
+        self._color = color or T.TEXT
         self.setMinimumWidth(10)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
 
@@ -380,7 +383,7 @@ class Header(QFrame):
         logo.setFixedSize(32, 32)
         logo.setAlignment(Qt.AlignCenter)
         logo.setFont(T.head_font(18, 700))
-        logo.setStyleSheet(f"background: {T.ACCENT}; color: white; border-radius: 8px;")
+        logo.setStyleSheet(f"background: {T.ACCENT}; color: {T.ON_ACCENT}; border-radius: 8px;")
         hl.addWidget(logo)
         hl.addWidget(label("Gorilla", 18, 700, head=True))
         self.home.setToolTip("На главную")
@@ -431,7 +434,7 @@ class FilmCard(Clickable):
         else:
             left = plural(st["total"], "выражение", "выражения", "выражений")
             right = "всё разобрано" if st["new"] == 0 else plural(st["new"], "новое", "новых", "новых")
-            rc = "#1E6146" if st["new"] == 0 else T.TEXT
+            rc = T.GOOD_TEXT if st["new"] == 0 else T.TEXT
         lay.addLayout(hbox(label(left, 13, 400, T.MUTED), "stretch", label(right, 13, 600, rc)))
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._menu)
@@ -475,7 +478,7 @@ class StartPage(QScrollArea):
         tile.setFont(T.icon_font(28))
         tile.setFixedSize(64, 64)
         tile.setAlignment(Qt.AlignCenter)
-        tile.setStyleSheet(f"background: {T.ACCENT_TINT}; color: {T.ACCENT}; border-radius: 16px;")
+        tile.setStyleSheet(f"background: {T.ACCENT_TINT}; color: {T.ACCENT_TEXT}; border-radius: 16px;")
         dl.addWidget(tile, 0, Qt.AlignHCenter)
         h1 = label("Перетащи фильм или субтитры", 30, 700, head=True)
         h1.setAlignment(Qt.AlignCenter)
@@ -529,7 +532,7 @@ class StartPage(QScrollArea):
         vals = list(statuses.values())
         analyzed = sum(1 for f in films if f["items"] is not None)
         for num, cap, col in ((vals.count(STATUS_KNOWN), "слов и выражений знаю", T.TEXT),
-                              (vals.count(STATUS_LEARN), "в списке «учу»", "#8A5A0C"),
+                              (vals.count(STATUS_LEARN), "в списке «учу»", T.LEARN_NUM),
                               (analyzed, "фильмов и серий разобрано", T.TEXT)):
             box = QFrame()
             box.setObjectName("StatCard")
@@ -565,7 +568,7 @@ class Sidebar(QFrame):
         super().__init__()
         self.setObjectName("Sidebar")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedWidth(230)
+        self.setFixedWidth(210)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 16, 12, 12)
         lay.setSpacing(4)
@@ -584,7 +587,7 @@ class Sidebar(QFrame):
         tl = QVBoxLayout(tot)
         tl.setContentsMargins(8, 12, 8, 4)
         tl.setSpacing(6)
-        self.tot_known, self.tot_learn, self.tot_ignore = (label("", 12, 700), label("", 12, 700, "#8A5A0C"),
+        self.tot_known, self.tot_learn, self.tot_ignore = (label("", 12, 700), label("", 12, 700, T.LEARN_NUM),
                                                            label("", 12, 700))
         for cap, val in (("Знаю", self.tot_known), ("Учу", self.tot_learn), ("Игнор", self.tot_ignore)):
             tl.addLayout(hbox(label(cap, 12, 400, T.MUTED), "stretch", val))
@@ -708,7 +711,7 @@ def draw_status_icon(p: QPainter, r: QRect, st: str):
         p.setBrush(QColor(T.ACCENT))
         p.setPen(Qt.NoPen)
         p.drawEllipse(QRectF(cx - 8, cy - 8, 16, 16))
-        p.setPen(QPen(QColor("white"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        p.setPen(QPen(QColor(T.ON_ACCENT), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         p.drawPolyline([QPoint(round(cx - 4), round(cy)), QPoint(round(cx - 1), round(cy + 3)),
                         QPoint(round(cx + 4), round(cy - 3))])
     elif st == STATUS_IGNORE:
@@ -792,7 +795,7 @@ class WordDelegate(QStyledItemDelegate):
             base = r.center().y() + 7
             for k in range(5):
                 h = 6 + k * 2
-                p.fillRect(QRect(freq_x + k * 8, base - h, 5, h), QColor(T.ACCENT if k < n else "#DDE2DB"))
+                p.fillRect(QRect(freq_x + k * 8, base - h, 5, h), QColor(T.ACCENT if k < n else T.BAR_EMPTY))
         # count
         p.setFont(T.font(13))
         p.setPen(QColor(T.TEXT2))
@@ -816,9 +819,11 @@ class ListHeader(QWidget):
         freq_x = cnt_x - gap - freq_w
         cefr_x = freq_x - gap - cefr_w
         kind_x = cefr_x - gap - kind_w
-        for x, t in ((r.left() + 46, "СЛОВО / ВЫРАЖЕНИЕ"), (kind_x, "ТИП"), (cefr_x, "CEFR"), (freq_x, "ЧАСТОТА"),
-                     (cnt_x, "×")):
-            p.drawText(QRect(x, 0, 200, r.height()), Qt.AlignLeft | Qt.AlignVCenter, t)
+        fm = QFontMetrics(p.font())
+        cols = [(r.left() + 46, "СЛОВО / ВЫРАЖЕНИЕ", kind_x - gap - (r.left() + 46)), (kind_x, "ТИП", kind_w),
+                (cefr_x, "CEFR", cefr_w), (freq_x, "ЧАСТОТА", freq_w), (cnt_x, "×", cnt_w)]
+        for x, t, w in cols:
+            p.drawText(QRect(x, 0, w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, fm.elidedText(t, Qt.ElideRight, w))
 
 
 # ================================================================ detail panel
@@ -830,7 +835,9 @@ class DetailPanel(QFrame):
         self.native_getter = native_getter
         self.setObjectName("Detail")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setFixedWidth(370)
+        self.setMinimumWidth(300)
+        self.setMaximumWidth(370)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -849,7 +856,7 @@ class DetailPanel(QFrame):
         self.term = label("", 30, 700, wrap=True, head=True)
         self.term.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.term)
-        self.tr = label("", 20, 600, T.ACCENT, wrap=True)
+        self.tr = label("", 20, 600, T.ACCENT_TEXT, wrap=True)
         self.tr.setTextInteractionFlags(Qt.TextSelectableByMouse)
         lay.addWidget(self.tr)
         self.meaning = label("", 14, 400, T.TEXT2, wrap=True)
@@ -971,9 +978,10 @@ class ListPage(QWidget):
         self.sort = QComboBox()
         for t, k in SORT_MODES:
             self.sort.addItem(t, k)
-        self.kind.setFixedWidth(150)
-        self.sort.setFixedWidth(190)
-        sb.setMinimumWidth(200)
+        self.kind.setFixedWidth(140)
+        self.sort.setFixedWidth(180)
+        sb.setMinimumWidth(160)
+        self.status.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         top = hbox(sb, self.kind, self.sort, spacing=10)
         top.setStretch(0, 1)
         cl.addLayout(top)
@@ -1106,7 +1114,7 @@ class CardsPage(QWidget):
         al = QVBoxLayout(ans)
         al.setContentsMargins(0, 0, 0, 0)
         al.setSpacing(8)
-        self.tr = label("", 26, 700, T.ACCENT, wrap=True)
+        self.tr = label("", 26, 700, T.ACCENT_TEXT, wrap=True)
         self.meaning = label("", 15, 400, T.TEXT2, wrap=True)
         self.note = label("", 13, 400, T.MUTED, wrap=True)
         for w in (self.tr, self.meaning, self.note):
@@ -1179,8 +1187,8 @@ class CardsPage(QWidget):
         s = self.session
         self.prog_left.setText(f"{min(self.i + (1 if self.current() else 0), n)} из {n}")
         self.prog_right.setText(
-            f"<span style='color:#1E6146;font-weight:600'>{s[STATUS_KNOWN]} знаю</span> · "
-            f"<span style='color:#8A5A0C;font-weight:600'>{s[STATUS_LEARN]} учу</span> · {s[STATUS_IGNORE]} игнор")
+            f"<span style='color:{T.GOOD_TEXT};font-weight:600'>{s[STATUS_KNOWN]} знаю</span> · "
+            f"<span style='color:{T.LEARN_NUM};font-weight:600'>{s[STATUS_LEARN]} учу</span> · {s[STATUS_IGNORE]} игнор")
         if n:
             self.bar.set_segments([(s[STATUS_KNOWN] / n, T.ACCENT), (s[STATUS_LEARN] / n, T.LEARN),
                                    (s[STATUS_IGNORE] / n, T.IGNORE)])
@@ -1218,7 +1226,7 @@ class CardsPage(QWidget):
             b = QPushButton(name)
             b.setFlat(True)
             b.setCursor(Qt.PointingHandCursor)
-            b.setStyleSheet(f"QPushButton {{ border: none; background: transparent; color: {T.ACCENT}; "
+            b.setStyleSheet(f"QPushButton {{ border: none; background: transparent; color: {T.ACCENT_TEXT}; "
                             "min-height: 20px; padding: 0; text-decoration: underline; }}")
             b.clicked.connect(lambda _=False, u=url: open_url(u))
             self.link_row.addWidget(b)
@@ -1307,6 +1315,7 @@ class ModelCard(Clickable):
 class SettingsPage(QWidget):
     back = Signal()
     changed = Signal()
+    theme_changed = Signal()
 
     def __init__(self, settings: Settings):
         super().__init__()
@@ -1482,6 +1491,12 @@ class SettingsPage(QWidget):
             seg.addWidget(b)
         gl.addLayout(seg)
         gl.addWidget(label("Идиомы, фразовые глаголы и сленг — всегда", 12, 400, T.MUTED, wrap=True))
+        gl.addSpacing(6)
+        gl.addWidget(label("Тема", 13, 500, T.TEXT2))
+        self.theme = Segmented(["Системная", "Светлая", "Тёмная"])
+        self.theme.set_index(THEMES.index(settings.theme) if settings.theme in THEMES else 0)
+        self.theme.changed.connect(self.save_theme)
+        gl.addWidget(self.theme)
         side.addWidget(gen)
 
         adv = QFrame()
@@ -1526,7 +1541,7 @@ class SettingsPage(QWidget):
         self.prov_title.setText(name)
         self.key.setText(self.s.api_keys.get(name, ""))
         self.key.setEchoMode(QLineEdit.Password)
-        self.site.setText(f"Ключ можно получить: <a href='{p['site']}' style='color:{T.ACCENT}'>{p['site']}</a>"
+        self.site.setText(f"Ключ можно получить: <a href='{p['site']}' style='color:{T.ACCENT_TEXT}'>{p['site']}</a>"
                           if p.get("site") else "")
         self.base.setText(self.s.base_urls.get(name) or p["base_url"])
         self.base_row.setVisible(p["kind"] != "anthropic")
@@ -1574,6 +1589,11 @@ class SettingsPage(QWidget):
         else:
             self.s.base_urls.pop(self.s.provider, None)
         self._save()
+
+    def save_theme(self, i: int):
+        self.s.theme = THEMES[i]
+        self._save()
+        self.theme_changed.emit()
 
     def save_level(self, lv: str):
         self.s.min_level = lv
@@ -1631,8 +1651,10 @@ class PingWorker(QThread):
 
 # ================================================================ main window
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, on_theme=None):
         super().__init__()
+        self.on_theme = on_theme  # callback: the controller rebuilds the window with the new palette
+        self.theme_pending = False
         self.settings = Settings.load()
         self.store = Store()
         self.worker: AnalyzeWorker | None = None
@@ -1644,7 +1666,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Gorilla — словарь фильма")
         self.setWindowIcon(app_icon())
         self.resize(1320, 840)
-        self.setMinimumSize(1100, 680)
+        self.setMinimumSize(1180, 700)
         self.setAcceptDrops(True)
 
         root = QWidget()
@@ -1698,6 +1720,7 @@ class MainWindow(QMainWindow):
         self.sidebar.open_film.connect(self.open_film)
         self.settings_page.back.connect(self.close_settings)
         self.settings_page.changed.connect(self.update_status)
+        self.settings_page.theme_changed.connect(self.request_theme)
         lp = self.listp
         lp.search.textChanged.connect(lambda t: self.set_filter(search=t.strip().lower()))
         lp.status.changed.connect(lambda i: self.set_filter(status=STATUS_FILTERS[i]))
@@ -1911,6 +1934,39 @@ class MainWindow(QMainWindow):
         self.header.open.setEnabled(True)
         self.header.cancel.hide()
         self.busy.hide()
+        if self.theme_pending:
+            self.theme_pending = False
+            QTimer.singleShot(0, self.request_theme)
+
+    # ---- theme
+    def request_theme(self):
+        if self.worker and self.worker.isRunning():
+            self.theme_pending = True  # rebuilding the window mid-analysis would drop the worker
+            return
+        if self.on_theme:
+            QTimer.singleShot(0, self.on_theme)
+
+    def snapshot(self) -> dict:
+        page = self.pages.currentWidget()
+        return {
+            "film": self.film, "items": self.model.items if self.film else None,
+            "cached": getattr(self, "cached", False), "mode": self.header.mode.index(),
+            "page": "settings" if page is self.settings_page else "work" if page is self.work else "start",
+            "prev_page": self.prev_page, "geometry": self.saveGeometry(),
+            "maximized": self.isMaximized(),
+        }
+
+    def restore(self, st: dict):
+        self.restoreGeometry(st["geometry"])
+        if st["film"] and st["items"] is not None:
+            self.film = st["film"]
+            self.show_items(st["items"], st["cached"])
+            self.set_mode(st["mode"])
+        if st["page"] == "settings":
+            self.show_settings()
+            self.prev_page = st["prev_page"]
+        elif st["page"] == "start":
+            self.show_start()
 
     def show_items(self, items: list, cached: bool):
         self.cached = cached
@@ -2083,3 +2139,69 @@ class MainWindow(QMainWindow):
         if e.type() == QEvent.WindowActivate and self.pages.currentWidget() is self.start:
             self.refresh_library()
         return super().event(e)
+
+
+# ================================================================ app controller (themes)
+def system_is_dark() -> bool:
+    try:
+        return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+    except AttributeError:  # Qt < 6.5
+        return False
+
+
+def set_dark_titlebar(w: QWidget, dark: bool) -> None:
+    """Windows 10/11: dark window caption to match the theme (DWMWA_USE_IMMERSIVE_DARK_MODE)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        val = ctypes.c_int(1 if dark else 0)
+        for attr in (20, 19):  # 20 on Win10 20H1+/Win11, 19 on older Win10
+            if ctypes.windll.dwmapi.DwmSetWindowAttribute(int(w.winId()), attr, ctypes.byref(val),
+                                                          ctypes.sizeof(val)) == 0:
+                break
+    except Exception:  # noqa: BLE001 — cosmetic only
+        pass
+
+
+class GorillaApp:
+    """Owns the main window; applies the theme (system / light / dark) and rebuilds the window on change."""
+
+    def __init__(self, app: QApplication):
+        self.app = app
+        self.window: MainWindow | None = None
+        try:
+            app.styleHints().colorSchemeChanged.connect(self._system_changed)
+        except AttributeError:
+            pass
+
+    def _dark(self) -> bool:
+        mode = Settings.load().theme
+        return mode == "dark" or (mode not in ("light", "dark") and system_is_dark())
+
+    def _system_changed(self, *_):
+        if Settings.load().theme not in ("light", "dark"):
+            self.apply()
+
+    def apply(self) -> MainWindow:
+        dark = self._dark()
+        T.apply(dark)
+        self.app.setPalette(T.palette())
+        self.app.setStyleSheet(T.QSS)
+        old = self.window
+        state = old.snapshot() if old else None
+        w = MainWindow(on_theme=self.apply)
+        if state:
+            w.restore(state)
+        if state and state["maximized"]:
+            w.showMaximized()
+        else:
+            w.show()
+        set_dark_titlebar(w, dark)
+        self.window = w
+        if old:
+            old.on_theme = None
+            old.hide()
+            old.deleteLater()
+        return w

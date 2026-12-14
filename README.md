@@ -10,6 +10,12 @@
 |---|---|---|
 | ![Карточки](docs/cards.png) | ![Старт](docs/start.png) | ![Настройки](docs/settings.png) |
 
+<details><summary>Тёмная тема</summary>
+
+![Тёмная тема](docs/list-dark.png)
+
+</details>
+
 ## Установка
 
 1. Скачай `Gorilla-…-win64.zip` со страницы [Releases](../../releases).
@@ -31,6 +37,7 @@
 - **Словари в один клик:** Cambridge / Larousse / Duden / RAE / Treccani / Priberam (по языку фильма), Reverso Context, Wiktionary, Urban Dictionary, YouGlish, Google Translate.
 - **Экспорт:** CSV и импорт в Anki.
 - **Кэш:** повторное открытие того же фильма не тратит токены.
+- **Темы:** светлая, тёмная или как в Windows (по умолчанию, переключается вместе с системой).
 
 ## Провайдеры ИИ
 
