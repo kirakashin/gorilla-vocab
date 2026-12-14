@@ -186,6 +186,8 @@ QScrollBar::handle:vertical {{ background: {SCROLL}; border-radius: 4px; min-hei
 QScrollBar::handle:vertical:hover {{ background: {SCROLL_HOVER}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+QSplitter::handle {{ background: transparent; }}
+QSplitter::handle:hover {{ background: {ACCENT_TINT}; }}
 QProgressBar#Busy {{ background: transparent; border: none; max-height: 3px; }}
 QProgressBar#Busy::chunk {{ background: {ACCENT}; }}
 QMenu {{ background: {SURFACE}; border: 1px solid {BORDER}; padding: 4px; }}

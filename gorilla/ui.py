@@ -15,7 +15,7 @@ from PySide6.QtGui import (QColor, QDesktopServices, QGuiApplication, QFontMetri
                            QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
                                QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget)
 
 from . import theme as T
@@ -309,7 +309,10 @@ def clear_layout(lay):
     while lay.count():
         it = lay.takeAt(0)
         if it.widget():
-            it.widget().deleteLater()
+            w = it.widget()
+            w.hide()  # deleteLater is deferred — without this the old widget is painted for a frame
+            w.setParent(None)
+            w.deleteLater()
         elif it.layout():
             clear_layout(it.layout())
 
@@ -620,6 +623,16 @@ SORT_MODES = [
     ("По алфавиту", "alpha"),
 ]
 STATUS_FILTERS = ["new", "learn", "known", "all"]
+LIST_MIN_W = 650  # the filter rows need this much; the details panel gets the rest
+# header-click sorting: value getters (None = no value, listed last) and the first-click direction
+COLUMN_KEYS = {
+    "term": lambda x: x["term"].lower(),
+    "kind": lambda x: KINDS.index(x["kind"]) if x["kind"] in KINDS else len(KINDS),
+    "cefr": lambda x: CEFR_LEVELS.index(x["cefr"]) if x["cefr"] in CEFR_LEVELS else None,
+    "freq": lambda x: x["zipf"],
+    "count": lambda x: x["count"],
+}
+COLUMN_DEFAULT_DESC = {"term": False, "kind": False, "cefr": True, "freq": False, "count": True}
 
 
 class WordsModel(QAbstractListModel):
@@ -630,6 +643,7 @@ class WordsModel(QAbstractListModel):
         self.view: list[dict] = []
         self.flt = {"status": "new", "kind": "", "level": "", "search": ""}
         self.mode = "diff_desc"
+        self.col_sort: tuple[str, bool] | None = None  # (column, descending) when mode == "column"
 
     def st(self, it) -> str:
         return self.status.get(it["key"], STATUS_NEW)
@@ -659,6 +673,16 @@ class WordsModel(QAbstractListModel):
         return True
 
     def rebuild(self):
+        if self.mode == "column" and self.col_sort:
+            col, desc = self.col_sort
+            g = COLUMN_KEYS[col]
+            rows = [it for it in self.items if self._accept(it)]
+            have = [it for it in rows if g(it) is not None]
+            missing = [it for it in rows if g(it) is None]  # e.g. no frequency for phrases: always at the end
+            self.beginResetModel()
+            self.view = sorted(have, key=lambda x: (g(x), x["term"].lower()), reverse=desc) + missing
+            self.endResetModel()
+            return
         key = {
             "diff_desc": lambda x: -x["difficulty"],
             "diff_asc": lambda x: x["difficulty"],
@@ -667,7 +691,7 @@ class WordsModel(QAbstractListModel):
             "count": lambda x: -x["count"],
             "shuffle": lambda x: x["rand"],
             "alpha": lambda x: x["term"].lower(),
-        }[self.mode]
+        }.get(self.mode, lambda x: -x["difficulty"])
         self.beginResetModel()
         self.view = sorted((it for it in self.items if self._accept(it)), key=key)
         self.endResetModel()
@@ -804,26 +828,65 @@ class WordDelegate(QStyledItemDelegate):
 
 
 class ListHeader(QWidget):
+    """Column titles; click = sort by that column, click again = reverse."""
+
+    sort_clicked = Signal(str)
+
     def __init__(self):
         super().__init__()
         self.setFixedHeight(34)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+        self.active: tuple[str, bool] | None = None
+        self._hover: str | None = None
 
-    def paintEvent(self, e):
-        p = QPainter(self)
+    def columns(self) -> list[tuple[str, str, int, int]]:
         r = self.rect()
-        p.setFont(T.font(11, 600))
-        p.setPen(QColor(T.MUTED))
         kind_w, cefr_w, freq_w, cnt_w = WordDelegate.COLS
         gap, right = 12, r.right() - 16 - 10  # scrollbar room
         cnt_x = right - cnt_w
         freq_x = cnt_x - gap - freq_w
         cefr_x = freq_x - gap - cefr_w
         kind_x = cefr_x - gap - kind_w
-        fm = QFontMetrics(p.font())
-        cols = [(r.left() + 46, "СЛОВО / ВЫРАЖЕНИЕ", kind_x - gap - (r.left() + 46)), (kind_x, "ТИП", kind_w),
-                (cefr_x, "CEFR", cefr_w), (freq_x, "ЧАСТОТА", freq_w), (cnt_x, "×", cnt_w)]
-        for x, t, w in cols:
-            p.drawText(QRect(x, 0, w, r.height()), Qt.AlignLeft | Qt.AlignVCenter, fm.elidedText(t, Qt.ElideRight, w))
+        return [("term", "СЛОВО / ВЫРАЖЕНИЕ", r.left() + 46, kind_x - gap - (r.left() + 46)),
+                ("kind", "ТИП", kind_x, kind_w), ("cefr", "CEFR", cefr_x, cefr_w),
+                ("freq", "ЧАСТОТА", freq_x, freq_w), ("count", "×", cnt_x, cnt_w + 10)]
+
+    def _col_at(self, x: int) -> str | None:
+        for key, _, cx, w in self.columns():
+            if cx - 6 <= x <= cx + w:
+                return key
+        return None
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        r = self.rect()
+        f = T.font(11, 600)
+        p.setFont(f)
+        fm = QFontMetrics(f)
+        for key, title, x, w in self.columns():
+            on = self.active is not None and self.active[0] == key
+            if on:
+                title += "  ↓" if self.active[1] else "  ↑"
+            p.setPen(QColor(T.TEXT if on or key == self._hover else T.MUTED))
+            p.drawText(QRect(x, 0, w, r.height()), Qt.AlignLeft | Qt.AlignVCenter,
+                       fm.elidedText(title, Qt.ElideRight, w))
+
+    def mouseMoveEvent(self, e):
+        col = self._col_at(round(e.position().x()))
+        if col != self._hover:
+            self._hover = col
+            self.setToolTip("Сортировать по этой колонке, ещё клик — в обратную сторону" if col else "")
+            self.update()
+
+    def leaveEvent(self, e):
+        self._hover = None
+        self.update()
+
+    def mouseReleaseEvent(self, e):
+        col = self._col_at(round(e.position().x()))
+        if col and e.button() == Qt.LeftButton:
+            self.sort_clicked.emit(col)
 
 
 # ================================================================ detail panel
@@ -835,8 +898,8 @@ class DetailPanel(QFrame):
         self.native_getter = native_getter
         self.setObjectName("Detail")
         self.setAttribute(Qt.WA_StyledBackground, True)
-        self.setMinimumWidth(300)
-        self.setMaximumWidth(370)
+        self.setMinimumWidth(280)
+        self.setMaximumWidth(900)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -950,12 +1013,22 @@ class ListPage(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         center = QWidget()
+        center.setMinimumWidth(LIST_MIN_W)
         cl = QVBoxLayout(center)
         cl.setContentsMargins(20, 16, 20, 12)
         cl.setSpacing(12)
-        lay.addWidget(center, 1)
         self.detail = DetailPanel(native_getter)
-        lay.addWidget(self.detail)
+        # draggable divider between the list and the details panel
+        self.split = QSplitter(Qt.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.setHandleWidth(6)
+        self.split.addWidget(center)
+        self.split.addWidget(self.detail)
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 0)
+        self.split.handle(1).setCursor(Qt.SplitHCursor)
+        self.split.handle(1).setToolTip("Потяни, чтобы изменить ширину панели")
+        lay.addWidget(self.split)
 
         sb = QFrame()
         sb.setObjectName("SearchBox")
@@ -1011,8 +1084,9 @@ class ListPage(QWidget):
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(1, 1, 1, 1)
         pl.setSpacing(0)
-        head = ListHeader()
-        head.setStyleSheet(f"background: {T.SIDEBAR}; border-bottom: 1px solid {T.BORDER};")
+        self.head = head = ListHeader()
+        head.setAttribute(Qt.WA_StyledBackground, True)
+        head.setStyleSheet(f"background: {T.SIDEBAR};")
         pl.addWidget(head)
         pl.addWidget(hline())
         self.view = QListView()
@@ -1726,6 +1800,9 @@ class MainWindow(QMainWindow):
         lp.status.changed.connect(lambda i: self.set_filter(status=STATUS_FILTERS[i]))
         lp.kind.currentIndexChanged.connect(lambda _: self.set_filter(kind=lp.kind.currentData()))
         lp.sort.currentIndexChanged.connect(self.sort_changed)
+        lp.head.sort_clicked.connect(self.header_sort)
+        self._split_save = QTimer(self, singleShot=True, interval=400, timeout=self.save_split)
+        lp.split.splitterMoved.connect(lambda *_: self._split_save.start())
         lp.selection_changed.connect(self.show_detail)
         lp.view.customContextMenuRequested.connect(self.list_menu)
         lp.view.doubleClicked.connect(lambda _: self.open_dict())
@@ -1761,8 +1838,19 @@ class MainWindow(QMainWindow):
         self.header.export.hide()
         self.header.file.hide()
 
+    def save_split(self):
+        w = self.listp.split.sizes()[1]
+        if w and w != self.settings.detail_width:
+            self.settings.detail_width = w
+            self.settings.save()
+
     def show_work(self):
+        first = self.pages.currentWidget() is not self.work
         self.pages.setCurrentWidget(self.work)
+        if first:
+            total = sum(self.listp.split.sizes()) or self.listp.width()
+            w = max(280, min(self.settings.detail_width, total - LIST_MIN_W))
+            self.listp.split.setSizes([max(LIST_MIN_W, total - w), w])
         self.header.mode.show()
         self.header.export.show()
         self.header.file.show()
@@ -1989,8 +2077,30 @@ class MainWindow(QMainWindow):
         self.update_counts()
         self.select_row(0)
 
+    def header_sort(self, col: str):
+        cur = self.model.col_sort if self.model.mode == "column" else None
+        desc = (not cur[1]) if cur and cur[0] == col else COLUMN_DEFAULT_DESC[col]
+        self.model.col_sort = (col, desc)
+        self.model.mode = "column"
+        combo = self.listp.sort
+        if combo.findData("column") < 0:
+            combo.addItem("По колонке", "column")
+        combo.blockSignals(True)
+        combo.setCurrentIndex(combo.findData("column"))
+        combo.blockSignals(False)
+        self.listp.head.active = (col, desc)
+        self.listp.head.update()
+        self.model.rebuild()
+        self.select_row(0)
+
     def sort_changed(self):
         mode = self.listp.sort.currentData()
+        if mode == "column":
+            if not self.model.col_sort:
+                return
+        else:
+            self.listp.head.active = None
+            self.listp.head.update()
         if mode == "shuffle":
             for it in self.model.items:
                 it["rand"] = random.random()

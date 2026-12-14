@@ -149,6 +149,7 @@ class Settings:
     chunk_chars: int = 6000
     parallel: int = 4
     hide_known: bool = True
+    detail_width: int = 370  # right panel in the word list, px (user-resizable)
     theme: str = "system"  # system | light | dark
 
     # convenience accessors for the active provider
