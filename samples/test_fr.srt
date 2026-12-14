@@ -1,0 +1,16 @@
+1
+00:00:01,000 --> 00:00:03,500
+T'as vu ma bagnole ? Elle est trop ouf.
+
+2
+00:00:04,000 --> 00:00:06,000
+- Laisse tomber, j'ai le cafard aujourd'hui.
+- Arrête de te prendre la tête.
+
+3
+00:00:06,500 --> 00:00:09,000
+Ce mec, il me pose un lapin à chaque fois.
+
+4
+00:00:09,500 --> 00:00:12,000
+On n'est pas sortis de l'auberge, franchement.
