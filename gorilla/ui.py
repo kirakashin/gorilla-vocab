@@ -15,13 +15,14 @@ from PySide6.QtGui import (QColor, QDesktopServices, QGuiApplication, QResizeEve
                            QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListView, QMainWindow, QMenu,
-                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QBoxLayout,
+                               QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QBoxLayout, QCheckBox, QProgressDialog,
                                QStackedWidget, QStyle, QStyledItemDelegate, QVBoxLayout, QWidget, QLayout)
 
 from . import theme as T
 from .config import CEFR_LEVELS, FILM_TOKENS_IN, FILM_TOKENS_OUT, PROVIDERS, Settings
 from .extractor import KIND_RU, KINDS, extract, freq_label
 from .languages import LANGS, PLACEHOLDERS, UI_NAMES, detect, lang_from_tag, links
+from . import __version__, updater
 from .llm import LLMError, ping, preload
 from .storage import STATUS_IGNORE, STATUS_KNOWN, STATUS_LEARN, STATUS_NEW, Store
 from .subtitles import SUB_EXT, VIDEO_EXT, SubtitleError, list_sources, load_any
@@ -509,6 +510,10 @@ class Header(QFrame):
         lay.addWidget(self.export)
         self.open = button("Открыть фильм", "primary", icon="add")
         lay.addWidget(self.open)
+        self.update_btn = button("Обновление", "outline", icon="download", icon_color=T.ACCENT_TEXT)
+        self.update_btn.setToolTip("Вышла новая версия Gorilla")
+        self.update_btn.hide()
+        lay.addWidget(self.update_btn)
         self.settings = button("", "icon", icon="settings")
         self.settings.setToolTip("Настройки ИИ")
         lay.addWidget(self.settings)
@@ -1534,6 +1539,7 @@ class SettingsPage(QWidget):
     back = Signal()
     changed = Signal()
     theme_changed = Signal()
+    check_updates_now = Signal()
 
     def __init__(self, settings: Settings):
         super().__init__()
@@ -1717,6 +1723,21 @@ class SettingsPage(QWidget):
         gl.addWidget(self.theme)
         side.addWidget(gen)
 
+        upd = QFrame()
+        upd.setObjectName("Panel")
+        ul = QVBoxLayout(upd)
+        ul.setContentsMargins(18, 16, 18, 16)
+        ul.setSpacing(10)
+        ul.addWidget(label(f"Gorilla {__version__}", 13, 600))
+        self.auto_upd = QCheckBox("Проверять обновления при запуске")
+        self.auto_upd.setChecked(settings.check_updates)
+        self.auto_upd.toggled.connect(self.save_updates)
+        ul.addWidget(self.auto_upd)
+        self.check_now = button("Проверить сейчас", icon="download")
+        self.check_now.clicked.connect(self.check_updates_now.emit)
+        ul.addWidget(self.check_now)
+        side.addWidget(upd)
+
         adv = QFrame()
         adv.setObjectName("Panel")
         al = QVBoxLayout(adv)
@@ -1808,6 +1829,10 @@ class SettingsPage(QWidget):
             self.s.base_urls.pop(self.s.provider, None)
         self._save()
 
+    def save_updates(self, on: bool):
+        self.s.check_updates = on
+        self._save()
+
     def save_theme(self, i: int):
         self.s.theme = THEMES[i]
         self._save()
@@ -1851,6 +1876,41 @@ class SettingsPage(QWidget):
             QMessageBox.information(self, "Работает", f"{self.s.provider} · {self.s.model} отвечает:\n{msg}")
         else:
             QMessageBox.warning(self, "Ошибка", msg)
+
+
+class UpdateCheckWorker(QThread):
+    result = Signal(object, str)  # info | None, error
+
+    def run(self):
+        try:
+            self.result.emit(updater.fetch_latest(), "")
+        except updater.UpdateError as e:
+            self.result.emit(None, str(e))
+        except Exception as e:  # noqa: BLE001
+            self.result.emit(None, f"{type(e).__name__}: {e}")
+
+
+class UpdateDownloadWorker(QThread):
+    progress = Signal(int, int)
+    done = Signal(str)  # unpacked folder with the new Gorilla.exe
+    failed = Signal(str)
+
+    def __init__(self, info: dict):
+        super().__init__()
+        self.info = info
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            z = updater.download(self.info, lambda d, n: self.progress.emit(d, n), lambda: self._cancel)
+            self.done.emit(str(updater.unpack(z)))
+        except updater.UpdateError as e:
+            self.failed.emit(str(e))
+        except Exception as e:  # noqa: BLE001
+            self.failed.emit(f"{type(e).__name__}: {e}")
 
 
 class PingWorker(QThread):
@@ -1939,6 +1999,11 @@ class MainWindow(QMainWindow):
         self.settings_page.back.connect(self.close_settings)
         self.settings_page.changed.connect(self.update_status)
         self.settings_page.theme_changed.connect(self.request_theme)
+        self.settings_page.check_updates_now.connect(lambda: self.check_updates(manual=True))
+        self.header.update_btn.clicked.connect(lambda: self.offer_update(self.update_info))
+        self.update_info: dict | None = None
+        self._upd_check = None
+        self._upd_dl = None
         lp = self.listp
         lp.search.textChanged.connect(lambda t: self.set_filter(search=t.strip().lower()))
         lp.status.changed.connect(lambda i: self.set_filter(status=STATUS_FILTERS[i]))
@@ -1972,6 +2037,7 @@ class MainWindow(QMainWindow):
         if not self.settings.api_key and "localhost" not in self.settings.base_url:
             QTimer.singleShot(400, lambda: self.header.status.setText("Сначала выбери ИИ и вставь ключ — ⚙ справа"))
         threading.Thread(target=preload, daemon=True).start()
+        QTimer.singleShot(3000, lambda: self.check_updates(manual=False))
 
     # ---- pages
     def show_start(self):
@@ -2176,6 +2242,107 @@ class MainWindow(QMainWindow):
             self.theme_pending = False
             QTimer.singleShot(0, self.request_theme)
 
+    # ---- updates
+    def check_updates(self, manual: bool):
+        import time
+
+        s = self.settings
+        if not manual and (not s.check_updates or time.time() - s.last_update_check < 12 * 3600):
+            return
+        if self._upd_check and self._upd_check.isRunning():
+            return
+        if manual:
+            self.settings_page.check_now.setEnabled(False)
+            self.settings_page.check_now.setText("Проверяю…")
+        self._upd_check = UpdateCheckWorker()
+        self._upd_check.result.connect(lambda info, err: self._update_checked(info, err, manual))
+        self._upd_check.start()
+
+    def _update_checked(self, info: dict | None, err: str, manual: bool):
+        import time
+
+        self.settings_page.check_now.setEnabled(True)
+        self.settings_page.check_now.setText("Проверить сейчас")
+        if err:
+            if manual:
+                QMessageBox.warning(self, "Обновления", err)
+            return
+        self.settings.last_update_check = time.time()
+        self.settings.save()
+        newer = updater.is_newer(info["tag"])
+        if newer and (manual or info["version"] != self.settings.skip_version):
+            self.show_update_button(info)
+            if manual:
+                self.offer_update(info)
+        elif manual:
+            QMessageBox.information(self, "Обновления", f"У тебя последняя версия — {__version__}.")
+
+    def show_update_button(self, info: dict):
+        self.update_info = info
+        self.header.update_btn.setText(f"Обновить до {info['version']}")
+        self.header.update_btn.show()
+
+    def offer_update(self, info: dict | None):
+        if not info:
+            return
+        ok, why = updater.can_self_update()
+        box = QMessageBox(self)
+        box.setWindowTitle("Обновление Gorilla")
+        box.setIcon(QMessageBox.Information)
+        box.setText(f"<b>Доступна версия {info['version']}</b> (у тебя {__version__})")
+        notes = re.sub(r"\n?🤖 Generated with.*", "", info.get("notes", ""), flags=re.S).strip()
+        box.setInformativeText((notes[:1200] + ("…" if len(notes) > 1200 else "")) +
+                               ("" if ok else f"\n\nАвтоматически обновить нельзя: {why}."))
+        b_now = box.addButton("Обновить сейчас" if ok else "Открыть страницу релиза", QMessageBox.AcceptRole)
+        box.addButton("Позже", QMessageBox.RejectRole)
+        b_skip = box.addButton("Пропустить версию", QMessageBox.DestructiveRole)
+        box.exec()
+        if box.clickedButton() is b_skip:
+            self.settings.skip_version = info["version"]
+            self.settings.save()
+            self.header.update_btn.hide()
+        elif box.clickedButton() is b_now:
+            if ok:
+                self.install_update(info)
+            else:
+                open_url(info["page"])
+
+    def install_update(self, info: dict):
+        if self.worker and self.worker.isRunning():
+            QMessageBox.information(self, "Обновление", "Дождись окончания разбора фильма и попробуй снова.")
+            return
+        mb = max(1, round((info.get("size") or 0) / 2**20))
+        dlg = QProgressDialog(f"Скачиваю Gorilla {info['version']} ({mb} МБ)…", "Отмена", 0, 100, self)
+        dlg.setWindowTitle("Обновление")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.setAutoClose(False)
+        dlg.setAutoReset(False)
+        dlg.setValue(0)
+        self._upd_dl = w = UpdateDownloadWorker(info)
+        w.progress.connect(lambda d, n: dlg.setValue(int(d * 100 / n)) if n else None)
+        dlg.canceled.connect(w.cancel)
+
+        def done(new_dir: str):
+            dlg.close()
+            QMessageBox.information(self, "Обновление", f"Gorilla {info['version']} скачана. "
+                                    "Приложение закроется, обновится и откроется снова — это пара секунд.")
+            try:
+                updater.launch_installer(Path(new_dir), info["version"])
+            except OSError as e:
+                QMessageBox.warning(self, "Обновление", f"Не удалось запустить установку: {e}")
+                return
+            QApplication.quit()
+
+        def failed(msg: str):
+            dlg.close()
+            if msg != "Отменено.":
+                QMessageBox.warning(self, "Обновление", msg + f"\n\nМожно скачать вручную: {info['page']}")
+
+        w.done.connect(done)
+        w.failed.connect(failed)
+        w.start()
+
     # ---- theme
     def request_theme(self):
         if self.worker and self.worker.isRunning():
@@ -2191,7 +2358,7 @@ class MainWindow(QMainWindow):
             "cached": getattr(self, "cached", False), "mode": self.header.mode.index(),
             "page": "settings" if page is self.settings_page else "work" if page is self.work else "start",
             "prev_page": self.prev_page, "geometry": self.saveGeometry(),
-            "maximized": self.isMaximized(),
+            "maximized": self.isMaximized(), "update_info": self.update_info,
         }
 
     def restore(self, st: dict):
@@ -2200,6 +2367,8 @@ class MainWindow(QMainWindow):
             self.film = st["film"]
             self.show_items(st["items"], st["cached"])
             self.set_mode(st["mode"])
+        if st.get("update_info"):
+            self.show_update_button(st["update_info"])
         if st["page"] == "settings":
             self.show_settings()
             self.prev_page = st["prev_page"]

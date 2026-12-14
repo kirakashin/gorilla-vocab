@@ -151,6 +151,9 @@ class Settings:
     hide_known: bool = True
     detail_width: int = 370  # right panel in the word list, px (user-resizable)
     theme: str = "system"  # system | light | dark
+    check_updates: bool = True  # look for a new GitHub release at start (at most every 12 h)
+    skip_version: str = ""  # "skip this version" in the update dialog
+    last_update_check: float = 0.0
 
     # convenience accessors for the active provider
     @property
